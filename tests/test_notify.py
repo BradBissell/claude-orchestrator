@@ -8,6 +8,7 @@ by sending too much.
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 import pytest
 
@@ -475,3 +476,51 @@ def test_top_only_with_one_item_is_a_normal_push(
     _eager().tick([_item()])
     assert posts == [("ephor: s1", "d", "high")]
     assert ("top only", "on") in notify.describe_config()
+
+
+# --- header safety (titles with emoji, control characters) --------------------
+
+
+def _capture_server() -> tuple[Any, list[dict[str, str]]]:
+    import http.server
+    import threading
+
+    seen: list[dict[str, str]] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            seen.append({k: v for k, v in self.headers.items()})
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, seen
+
+
+def test_a_non_latin1_title_is_sent_rfc2047_encoded_not_dropped() -> None:
+    import base64
+
+    server, seen = _capture_server()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/topic"
+        title = "✅ DR-1 ready — 李\r\nX-Injected: 1\x1b]0;x\x07"
+        assert notify._post(url, title, "body", "default", "robot") is True
+    finally:
+        server.shutdown()
+    (headers,) = seen
+    assert "X-Injected" not in headers
+    encoded = headers["Title"]
+    assert encoded.startswith("=?UTF-8?B?") and encoded.endswith("?=")
+    decoded = base64.b64decode(encoded[len("=?UTF-8?B?") : -2]).decode()
+    assert decoded == "✅ DR-1 ready — 李 X-Injected: 1 ]0;x"
+
+
+def test_header_value_leaves_plain_ascii_alone_and_strips_controls() -> None:
+    assert notify.header_value("DR-1 waiting") == "DR-1 waiting"
+    assert notify.header_value("a\r\nb\tc") == "a b c"

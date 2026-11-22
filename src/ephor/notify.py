@@ -54,11 +54,13 @@ does not re-announce a board you have already seen.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import logging
 import os
 import queue
+import re
 import threading
 import time
 import urllib.error
@@ -265,17 +267,35 @@ def state_path() -> Path:
 # --- transport -----------------------------------------------------------
 
 
+_HEADER_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+
+
+def header_value(value: str) -> str:
+    """``value`` made safe to send as an HTTP header.
+
+    Control characters go (a CR/LF would be refused by http.client — the
+    push silently lost — or split the header). Anything outside ASCII is
+    sent RFC 2047-encoded (``=?UTF-8?B?…?=``), which ntfy decodes: Python
+    can only send Latin-1 in a header and raised on anything else, which
+    dropped every push whose title held an emoji or a non-Latin name.
+    """
+    text = " ".join(_HEADER_UNSAFE.sub(" ", value or "").split())
+    if text.isascii():
+        return text
+    return "=?UTF-8?B?" + base64.b64encode(text.encode("utf-8")).decode("ascii") + "?="
+
+
 def _post(url: str, title: str, body: str, priority: str, tag: str, click: str = "") -> bool:
     """One POST. False on any failure — a missed push never raises."""
     headers = {
         # ntfy reads these; a generic webhook ignores them and reads the body.
-        "Title": title,
-        "Priority": priority,
-        "Tags": tag,
+        "Title": header_value(title),
+        "Priority": header_value(priority),
+        "Tags": header_value(tag),
         "Content-Type": "text/plain; charset=utf-8",
     }
     if click:
-        headers["Click"] = click
+        headers["Click"] = header_value(click)
     token = notify_token()
     if token:
         headers["Authorization"] = f"Bearer {token}"
