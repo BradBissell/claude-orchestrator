@@ -43,7 +43,6 @@ runs (it is the only writer of session status lines), and the report says so.
 
 from __future__ import annotations
 
-import itertools
 import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
@@ -262,10 +261,11 @@ class Completion:
 def completions(all_moves: Sequence[Move]) -> list[Completion]:
     """One per observed move into a done-category status from outside one.
 
-    The cycle is everything since the ticket's previous completion; its
-    start is the first observed move into an in-progress status in it. A
-    ticket that appeared on the board already in progress, or skipped
-    straight to done, has no observed start.
+    The cycle is everything since the ticket's previous completion, or
+    since it last came (back) onto the board; its start is the first
+    observed move into an in-progress status in it. A ticket that appeared
+    on the board already in progress starts at Jira's category-change date
+    when that was logged; one that skipped straight to done has no start.
     """
     by_ticket: dict[str, list[Move]] = {}
     for move in all_moves:
@@ -274,9 +274,13 @@ def completions(all_moves: Sequence[Move]) -> list[Completion]:
     for ticket, history in by_ticket.items():
         cycle: list[Move] = []
         for move in history:
-            finishing = (
-                move.to_category == _DONE and move.from_category != _DONE and not move.appeared
-            )
+            if move.appeared:
+                # Back on the board after a spell out of view: whatever began
+                # before it may have finished (or restarted) unseen, so the
+                # cycle starts over at Jira's date for this appearance.
+                cycle = [move]
+                continue
+            finishing = move.to_category == _DONE and move.from_category != _DONE
             if not finishing:
                 cycle.append(move)
                 continue
@@ -312,18 +316,34 @@ def completions(all_moves: Sequence[Move]) -> list[Completion]:
 
 
 def lane_visits(all_moves: Sequence[Move]) -> list[tuple[str, datetime, float]]:
-    """``(lane, left_at, seconds)`` for every lane visit whose entry *and* exit were seen."""
+    """``(lane, left_at, seconds)`` for every lane visit whose entry *and* exit were seen.
+
+    A visit is the span between moves that change the ticket's lane;
+    moves between statuses of one lane are part of it.
+    """
     by_ticket: dict[str, list[Move]] = {}
     for move in all_moves:
         by_ticket.setdefault(move.ticket, []).append(move)
     visits: list[tuple[str, datetime, float]] = []
     for history in by_ticket.values():
-        for entered, left in itertools.pairwise(history):
-            # A visit that began before ephor saw it has no entry time; time
-            # spent in a done status is not cycle time.
-            if entered.appeared or not entered.to_lane or entered.to_category == _DONE:
+        entered: Move | None = None  # the move that began the current visit
+        for move in history:
+            if entered is not None and not move.appeared and move.to_lane == entered.to_lane:
+                # A status change inside one lane (In Progress → In Dev)
+                # continues the visit; it does not end one and start another.
                 continue
-            visits.append((entered.to_lane, left.at, (left.at - entered.at).total_seconds()))
+            # A visit that began before ephor saw it has no entry time, and
+            # one the ticket left the board during has no exit time; time
+            # spent in a done status is not cycle time.
+            if (
+                entered is not None
+                and not move.appeared
+                and not entered.appeared
+                and entered.to_lane
+                and entered.to_category != _DONE
+            ):
+                visits.append((entered.to_lane, move.at, (move.at - entered.at).total_seconds()))
+            entered = move
     return visits
 
 

@@ -326,6 +326,70 @@ def test_a_ticketless_dashboard_merge_and_the_ticks_are_one_outcome() -> None:
     assert [(o.ticket, o.number, o.state) for o in outcomes] == [("DR-1", 5, "MERGED")]
 
 
+_LANES_BOARD = board.parse(
+    {
+        "board": {
+            "projects": ["DR"],
+            "columns": [
+                "To Do",
+                {"name": "In Progress", "statuses": ["In Progress", "In Dev"]},
+                "Done",
+            ],
+        }
+    }
+).board
+
+
+def _lane_move(ticket: str, at: str, frm: str, to: str, lanes: tuple[str, str]) -> Event:
+    order = ["To Do", "In Progress", "Done"]
+    category = {"To Do": "new", "Done": "done"}
+    return Event(
+        EventKind.TICKET_TRANSITIONED,
+        at,
+        ticket=ticket,
+        extra={
+            "from_status": frm,
+            "to_status": to,
+            "appeared": False,
+            "from_category": category.get(frm, "indeterminate"),
+            "to_category": category.get(to, "indeterminate"),
+            "from_lane": lanes[0],
+            "to_lane": lanes[1],
+            "from_lane_index": order.index(lanes[0]),
+            "to_lane_index": order.index(lanes[1]),
+        },
+    )
+
+
+def test_a_status_change_inside_a_lane_does_not_split_the_visit() -> None:
+    events = [
+        _lane_move("DR-2", _at(16, 0), "To Do", "In Progress", ("To Do", "In Progress")),
+        _lane_move("DR-2", _at(17, 0), "In Progress", "In Dev", ("In Progress", "In Progress")),
+        _lane_move("DR-2", _at(18, 0), "In Dev", "Done", ("In Progress", "Done")),
+    ]
+    report = weekly.compute(events, now=NOW, weeks=1, board=_LANES_BOARD)
+    assert report.lanes == {"In Progress": [2 * 86400.0]}
+
+
+def test_leaving_the_board_ends_the_visit_and_the_cycle() -> None:
+    back = _move("DR-8", _at(17), "", "In Progress")
+    assert back.extra is not None
+    back.extra["entered_at"] = _at(16, 12)
+    events = [
+        _move("DR-8", _at(10), "To Do", "In Progress"),
+        # Off the board (reassigned) for a week, then back: what happened in
+        # between was not seen.
+        back,
+        _move("DR-8", _at(18, 12), "In Progress", "Done"),
+    ]
+    report = weekly.compute(events, now=NOW, weeks=1, board=BOARD)
+    (week,) = report.weeks
+    # No In Progress visit has both ends seen.
+    assert "In Progress" not in report.lanes
+    # The cycle restarts at the reappearance, at Jira's date for it.
+    assert week.lead_sec == [2 * 86400.0] and week.estimated_start == 1
+
+
 # --- the CLI ---------------------------------------------------------------------
 
 
