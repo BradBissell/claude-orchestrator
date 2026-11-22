@@ -137,6 +137,9 @@ class Move:
     # A ticket new to the board: when Jira says its status category last
     # changed (an estimate of when its current spell began), else None.
     entered_at: datetime | None = None
+    # The snapshot's per-ticket entry counter (see ephor.flows.snapshot):
+    # with to_status, it names one visit. None on lines that predate it.
+    seq: int | None = None
 
     @property
     def backward(self) -> bool:
@@ -180,8 +183,16 @@ def _lane(status: str, logged: object, board: BoardSettings | None) -> tuple[str
 
 
 def moves(events: Iterable[eventlog.Event], board: BoardSettings | None = None) -> list[Move]:
-    """Every ``ticket_transitioned`` line as a :class:`Move`, oldest first."""
+    """Every ``ticket_transitioned`` line as a :class:`Move`, oldest first.
+
+    A move is logged before the snapshot that records it is saved, so a
+    tick whose save fails logs it again on the next tick. ``(ticket, seq,
+    to_status)`` names one visit, and its first line is the one kept — a
+    repeat would read as a second completion and a zero-second lane visit.
+    Lines without a ``seq`` (older ones) are taken as they are.
+    """
     found: list[Move] = []
+    seen: set[tuple[str, int, str]] = set()
     for event in events:
         if event.kind is not eventlog.EventKind.TICKET_TRANSITIONED or not event.ticket:
             continue
@@ -207,6 +218,13 @@ def moves(events: Iterable[eventlog.Event], board: BoardSettings | None = None) 
             from_index = logged_from
         if isinstance(logged_to, int) and not isinstance(logged_to, bool):
             to_index = logged_to
+        raw_seq = extra.get("seq")
+        seq = raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else None
+        if seq is not None:
+            visit = (event.ticket.upper(), seq, to.strip().lower())
+            if visit in seen:
+                continue
+            seen.add(visit)
         found.append(
             Move(
                 ticket=event.ticket.upper(),
@@ -221,6 +239,7 @@ def moves(events: Iterable[eventlog.Event], board: BoardSettings | None = None) 
                 to_index=to_index,
                 appeared=appeared,
                 entered_at=_parse(str(extra.get("entered_at") or "")) if appeared else None,
+                seq=seq,
             )
         )
     found.sort(key=lambda m: m.at)
@@ -425,9 +444,11 @@ class PrOutcome:
 def pr_outcomes(events: Sequence[eventlog.Event], tickets: Mapping[str, str]) -> list[PrOutcome]:
     """The latest terminal state of each PR, from the dashboard's and the tick's lines.
 
-    Both writers may log the same merge; keyed on (ticket, number) the
-    latest line wins, so a PR closed and later reopened and merged is one
-    merge. Close reasons come from ``close_reason`` lines: the latest naming
+    Both writers may log the same merge, and the tick logs it again after
+    a failed snapshot save; keyed on (ticket, number) the latest line wins,
+    so a PR closed and later reopened and merged is one merge. A dashboard
+    line with no ticket is dropped when a ticketed line has the same PR
+    number and state. Close reasons come from ``close_reason`` lines: the latest naming
     the PR, else the latest naming the ticket.
     """
     latest: dict[tuple[str, int], PrOutcome] = {}
@@ -456,6 +477,12 @@ def pr_outcomes(events: Sequence[eventlog.Event], tickets: Mapping[str, str]) ->
         ticket = (event.ticket or tickets.get(event.session_id, "")).upper()
         number = int(match.group(1))
         latest[(ticket, number)] = PrOutcome(ticket=ticket, number=number, state=state, at=when)
+    # A dashboard line whose session was never bound to a ticket keys on "";
+    # the tick logs the same PR under its ticket. One PR, one outcome.
+    for ticket, number in [k for k in latest if not k[0]]:
+        bare = latest[(ticket, number)]
+        if any(t and n == number and o.state == bare.state for (t, n), o in latest.items()):
+            del latest[(ticket, number)]
     found: list[PrOutcome] = []
     for (ticket, number), outcome in latest.items():
         if outcome.state == "CLOSED":

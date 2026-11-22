@@ -50,7 +50,7 @@ def _at(day: int, hour: int = 12, minute: int = 0) -> str:
     return datetime(2026, 11, day, hour, minute, tzinfo=UTC).isoformat()
 
 
-def _move(ticket: str, at: str, frm: str, to: str) -> Event:
+def _move(ticket: str, at: str, frm: str, to: str, *, seq: int | None = None) -> Event:
     extra: dict[str, Any] = {
         "from_status": frm,
         "to_status": to,
@@ -61,6 +61,7 @@ def _move(ticket: str, at: str, frm: str, to: str) -> Event:
         "to_lane": _LANE[to],
         "from_lane_index": _INDEX.get(frm, -1),
         "to_lane_index": _INDEX[to],
+        **({"seq": seq} if seq is not None else {}),
     }
     return Event(EventKind.TICKET_TRANSITIONED, at, ticket=ticket, extra=extra)
 
@@ -291,6 +292,38 @@ def test_an_empty_tape_says_why_it_is_empty() -> None:
     report = weekly.compute([], now=NOW, weeks=1)
     assert report.total.done == []
     assert any("no ticket_transitioned lines" in n for n in report.notes)
+
+
+def test_a_move_relogged_after_a_failed_snapshot_save_counts_once() -> None:
+    # The tick logs moves before saving the snapshot; a failed save makes
+    # the next tick log the same moves (same seq) again.
+    events = [
+        _move("DR-1", _at(16, 9), "To Do", "In Progress", seq=1),
+        _move("DR-1", _at(16, 9, 5), "To Do", "In Progress", seq=1),
+        _move("DR-1", _at(17, 9), "In Progress", "Done", seq=2),
+        _move("DR-1", _at(17, 9, 5), "In Progress", "Done", seq=2),
+    ]
+    report = weekly.compute(events, now=NOW, weeks=1, board=BOARD)
+    (week,) = report.weeks
+    assert week.done == ["DR-1"]
+    assert week.lead_sec == [86400.0]
+    assert report.lanes == {"In Progress": [86400.0]}
+
+
+def test_a_ticketless_dashboard_merge_and_the_ticks_are_one_outcome() -> None:
+    events = [
+        # A session never bound to a ticket: the dashboard's line has none.
+        Event(EventKind.PR_STATE_CHANGED, _at(17), session_id="sx", detail="#5: OPEN → MERGED"),
+        Event(
+            EventKind.PR_STATE_CHANGED, _at(17, 12, 1), ticket="DR-1", detail="#5: OPEN → MERGED"
+        ),
+        # Re-logged by the tick after a failed snapshot save.
+        Event(
+            EventKind.PR_STATE_CHANGED, _at(17, 12, 2), ticket="DR-1", detail="#5: OPEN → MERGED"
+        ),
+    ]
+    outcomes = weekly.pr_outcomes(events, {})
+    assert [(o.ticket, o.number, o.state) for o in outcomes] == [("DR-1", 5, "MERGED")]
 
 
 # --- the CLI ---------------------------------------------------------------------
