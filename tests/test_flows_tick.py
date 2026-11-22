@@ -167,6 +167,7 @@ class FakeLaunch:
         target_session: str,
         extra_env: dict[str, str] | None,
         mcp_config: str = "",
+        flow: str = "",
     ) -> StartResult:
         self.starts.append(
             {
@@ -181,6 +182,7 @@ class FakeLaunch:
                 "target_session": target_session,
                 "extra_env": extra_env,
                 "mcp_config": mcp_config,
+                "flow": flow,
             }
         )
         if self.fail:

@@ -320,6 +320,7 @@ in. Its environment includes:
 | Variable | Value |
 |---|---|
 | `EPHOR_FLOW_RUN` | The run id, e.g. `DR-8222.review.10-3` |
+| `EPHOR_FLOW`, `EPHOR_MCP_CONFIG` | `start =` only: the flow's name and the MCP profile it launched with (if any). The hook keeps them, with `EPHOR_FLOW_RUN`, in the session's state file, so `ephor resume` reopens the agent on the same profile and OTel tags. |
 | `EPHOR_FLOW_PAYLOAD` | Path to a 0600 JSON file describing the event (below) |
 | `EPHOR_TICKET` | The ticket key. Agent sessions pick this up, so the dashboard binds them to the ticket. |
 | `OTEL_RESOURCE_ATTRIBUTES` | `start =` only: the inherited value plus `ephor.ticket`, `ephor.run_id` and `ephor.flow`, so an agent with OpenTelemetry enabled reports its usage by ticket and run (see the README's *Cost by ticket*). ephor never enables telemetry itself. |

@@ -243,6 +243,7 @@ def test_a_worktree_agent_flow_passes_the_flow_env_to_the_launcher(tmp_path: Pat
         target_session: str,
         extra_env: dict[str, str] | None,
         mcp_config: str = "",
+        flow: str = "",
     ) -> StartResult:
         seen.update(
             ticket=ticket,
@@ -256,6 +257,7 @@ def test_a_worktree_agent_flow_passes_the_flow_env_to_the_launcher(tmp_path: Pat
             target_session=target_session,
             extra_env=extra_env,
             mcp_config=mcp_config,
+            flow=flow,
         )
         return StartResult(True, "ok", window="@3", pane="%3")
 
@@ -279,6 +281,8 @@ def test_a_worktree_agent_flow_passes_the_flow_env_to_the_launcher(tmp_path: Pat
     assert seen["prompt"] == "/implement DR-1"
     assert seen["title"] == RUN.title
     assert seen["mcp_config"] == ""
+    # The flow is handed over as it is, not parsed back out of the run id.
+    assert seen["flow"] == RUN.flow
 
 
 def test_live_panes(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -64,6 +64,7 @@ class StartFn(Protocol):
         target_session: str,
         extra_env: dict[str, str] | None,
         mcp_config: str,
+        flow: str,
     ) -> StartResult: ...
 
 
@@ -109,6 +110,7 @@ def _start(
     target_session: str,
     extra_env: dict[str, str] | None,
     mcp_config: str,
+    flow: str,
 ) -> StartResult:
     return launcher.start(
         ticket_raw,
@@ -122,6 +124,7 @@ def _start(
         target_session=target_session,
         extra_env=extra_env,
         mcp_config=mcp_config,
+        flow=flow,
     )
 
 
@@ -268,6 +271,7 @@ def _launch_agent(
             target_session=settings.tmux_session,
             extra_env=extra,
             mcp_config=mcp_config,
+            flow=run.flow,
         )
         if not result.ok:
             return LaunchOutcome(False, result.message)

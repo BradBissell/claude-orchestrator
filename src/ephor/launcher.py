@@ -416,12 +416,6 @@ def otel_resource_attributes(
     return ",".join([*kept, *ours])
 
 
-def flow_of_run(run_id: str) -> str:
-    """The flow name inside a run id (``<KEY>.<flow>.<generation>``), or ""."""
-    parts = (run_id or "").split(".")
-    return parts[1] if len(parts) >= 3 else ""
-
-
 def _otel_env(ticket: str, run_id: str = "", flow: str = "") -> dict[str, str]:
     value = otel_resource_attributes(ticket=ticket, run_id=run_id, flow=flow)
     return {OTEL_ATTRS_ENV: value} if value and (ticket or run_id or flow) else {}
@@ -468,14 +462,32 @@ def agent_invocation(
     """
     agent = get_provider(provider)
     command = f"{agent.binary} {shlex.quote(prompt)}" if prompt else agent.binary
-    env = {"EPHOR_PROVIDER": agent.name}
+    return _with_launch_env(agent.name, command, ticket, run_id, flow, mcp_config)
+
+
+def _with_launch_env(
+    provider: str, command: str, ticket: str, run_id: str, flow: str, mcp_config: str
+) -> tuple[str, dict[str, str]]:
+    """``command`` with the MCP flags appended, and the environment of a launch.
+
+    The run, flow and MCP profile also go into the environment as
+    ``EPHOR_FLOW_RUN`` / ``EPHOR_FLOW`` / ``EPHOR_MCP_CONFIG``: the hook writes
+    them into the session's state file, which is how :func:`resume` later
+    starts the session the way it was launched.
+    """
+    env = {"EPHOR_PROVIDER": provider}
     if ticket:
         env["EPHOR_TICKET"] = ticket
+    if run_id:
+        env["EPHOR_FLOW_RUN"] = run_id
+    if flow:
+        env["EPHOR_FLOW"] = flow
     env.update(_otel_env(ticket, run_id, flow))
-    if mcp_config and supports_mcp_config(agent.name):
+    if mcp_config and supports_mcp_config(provider):
         path = str(Path(mcp_config).expanduser())
         command = f"{command} --strict-mcp-config --mcp-config {shlex.quote(path)}"
         env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
+        env["EPHOR_MCP_CONFIG"] = path
     return command, env
 
 
@@ -494,6 +506,7 @@ def start(
     target_session: str = "",
     extra_env: dict[str, str] | None = None,
     mcp_config: str = "",
+    flow: str = "",
 ) -> StartResult:
     """Create the worktree, open the window, launch the agent, record the work.
 
@@ -505,8 +518,8 @@ def start(
     both default to the interactive behaviour ``ephor start`` has always had.
     ``extra_env`` is added to the window's environment — the flows tick uses
     it to hand an agent its run id and payload file, and the run id (with
-    the flow it names) also goes into the agent's OTel resource attributes.
-    ``mcp_config`` is :func:`agent_invocation`'s.
+    ``flow``, the flow that made it) also goes into the agent's OTel
+    resource attributes. ``mcp_config`` is :func:`agent_invocation`'s.
     """
     ticket = normalize_ticket(ticket_raw)
     if ticket is None:
@@ -545,7 +558,7 @@ def start(
             ticket=ticket,
             prompt=prompt,
             run_id=flow_run,
-            flow=flow_of_run(flow_run),
+            flow=flow,
             mcp_config=mcp_config,
         )
     else:
@@ -640,12 +653,20 @@ def resume(
     cwd: str,
     ticket: str = "",
     name: str = "",
+    mcp_config: str = "",
+    run_id: str = "",
+    flow: str = "",
 ) -> StartResult:
     """Reopen a finished session in a new tmux window, in its original cwd.
 
     Every provider that can resume takes the session id behind a flag it
     already declares in :mod:`ephor.providers`; the ones that cannot are told
     so plainly rather than launched into a fresh, confusingly-empty session.
+
+    ``mcp_config``, ``run_id`` and ``flow`` are what the session was launched
+    with (its state file keeps them): a session launched on an MCP profile
+    resumes on it — never widened to every server — and keeps its OTel tags.
+    A profile that is gone refuses the resume rather than drop it.
     """
     try:
         agent = get_provider(provider)
@@ -657,11 +678,23 @@ def resume(
     if not target.is_dir():
         return StartResult(False, f"{cwd} no longer exists")
 
-    command = f"{agent.binary} {agent.resume_flags[0]} {shlex.quote(session_id)}"
-    env = {"EPHOR_PROVIDER": agent.name}
-    if ticket:
-        env["EPHOR_TICKET"] = ticket
-    env.update(_otel_env(ticket))
+    if (
+        mcp_config
+        and supports_mcp_config(agent.name)
+        and not Path(mcp_config).expanduser().is_file()
+    ):
+        return StartResult(
+            False, f"MCP profile {mcp_config} no longer exists — it was launched with it"
+        )
+
+    command, env = _with_launch_env(
+        agent.name,
+        f"{agent.binary} {agent.resume_flags[0]} {shlex.quote(session_id)}",
+        ticket,
+        run_id,
+        flow,
+        mcp_config,
+    )
     window, pane, message = open_window(name or ticket or agent.name, target, command, env)
     if window is None:
         return StartResult(False, message, worktree=str(target))

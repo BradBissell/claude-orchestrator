@@ -326,6 +326,82 @@ def test_resume_uses_the_providers_own_flag(
     assert seen["command"] == "claude --resume abc123"
 
 
+def test_resume_keeps_the_mcp_profile_and_otel_tags_it_was_launched_with(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = tmp_path / "auto.json"
+    profile.write_text("{}")
+    seen: dict[str, Any] = {}
+
+    def fake_window(
+        name: str, cwd: Path, command: str, env: dict[str, str], **kwargs: object
+    ) -> tuple[str, str, str]:
+        seen.update(command=command, env=env)
+        return "@1", "%1", "ok"
+
+    monkeypatch.setattr(launcher, "open_window", fake_window)
+    result = launcher.resume(
+        "abc123",
+        provider="claude",
+        cwd=str(tmp_path),
+        ticket="DR-1",
+        mcp_config=str(profile),
+        run_id="DR-1.review.10-1",
+        flow="review",
+    )
+    assert result.ok is True
+    assert seen["command"] == (f"claude --resume abc123 --strict-mcp-config --mcp-config {profile}")
+    env = seen["env"]
+    assert env["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
+    assert env["OTEL_RESOURCE_ATTRIBUTES"] == (
+        "ephor.ticket=DR-1,ephor.run_id=DR-1.review.10-1,ephor.flow=review"
+    )
+    # Carried again, so a second resume finds them in the state file too.
+    assert (env["EPHOR_FLOW_RUN"], env["EPHOR_FLOW"], env["EPHOR_MCP_CONFIG"]) == (
+        "DR-1.review.10-1",
+        "review",
+        str(profile),
+    )
+
+
+def test_resume_refuses_rather_than_drop_a_vanished_mcp_profile(tmp_path: Path) -> None:
+    result = launcher.resume(
+        "abc123", provider="claude", cwd=str(tmp_path), mcp_config=str(tmp_path / "gone.json")
+    )
+    assert result.ok is False and "no longer exists" in result.message
+
+
+def test_cli_resume_passes_the_sessions_launch_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ephor import cli
+    from ephor.state.models import AgentState
+
+    agent = AgentState(
+        session_id="abc123",
+        cwd=str(tmp_path),
+        started_at="2026-11-20T00:00:00Z",
+        provider="claude",
+        flow_run="DR-1.review.10-1",
+        flow="review",
+        mcp_config="/p/auto.json",
+    )
+    seen: dict[str, Any] = {}
+
+    def fake_resume(session_id: str, **kwargs: Any) -> launcher.StartResult:
+        seen.update(kwargs)
+        return launcher.StartResult(True, "ok")
+
+    monkeypatch.setattr(cli, "_resolve_sid", lambda prefix: agent)
+    monkeypatch.setattr(launcher, "resume", fake_resume)
+    assert cli.main(["resume", "abc"]) == 0
+    assert (seen["mcp_config"], seen["run_id"], seen["flow"]) == (
+        "/p/auto.json",
+        "DR-1.review.10-1",
+        "review",
+    )
+
+
 def test_resume_reports_a_vanished_worktree(tmp_path: Path) -> None:
     result = launcher.resume("sid", provider="claude", cwd=str(tmp_path / "gone"))
     assert result.ok is False
@@ -588,10 +664,19 @@ def test_agent_invocation_names_the_flow_run_for_otel() -> None:
     assert "CLAUDE_CODE_ENABLE_TELEMETRY" not in env
 
 
-def test_flow_of_run_reads_the_flow_out_of_a_run_id() -> None:
-    assert launcher.flow_of_run("DR-1.self-review.pr12") == "self-review"
-    assert launcher.flow_of_run("") == ""
-    assert launcher.flow_of_run("DR-1") == ""
+def test_a_launch_tells_the_hook_its_run_flow_and_mcp_profile() -> None:
+    _, env = launcher.agent_invocation(
+        "claude",
+        ticket="DR-1",
+        run_id="DR-1.self.review.10-1",
+        flow="self.review",
+        mcp_config="/p/auto.json",
+    )
+    # The flow as given, even one whose name a run id cannot be split on.
+    assert env["EPHOR_FLOW"] == "self.review"
+    assert env["EPHOR_FLOW_RUN"] == "DR-1.self.review.10-1"
+    assert env["EPHOR_MCP_CONFIG"] == "/p/auto.json"
+    assert "ephor.flow=self.review" in env["OTEL_RESOURCE_ATTRIBUTES"]
 
 
 def test_mcp_config_is_appended_after_the_prompt_for_claude_only() -> None:
@@ -629,6 +714,7 @@ def test_start_passes_the_flow_run_and_mcp_profile_to_the_agent(
         cwd=repo,
         prompt="/implement DR-1",
         extra_env={"EPHOR_FLOW_RUN": "DR-1.impl.3-1"},
+        flow="impl",
         mcp_config="/etc/auto.json",
     )
     assert result.ok is True

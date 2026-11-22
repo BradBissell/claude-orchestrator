@@ -50,6 +50,13 @@ class AgentState:
     # inherits from the agent process. A declaration beats every heuristic in
     # ephor.jira, so this is what the dashboard prefers when it is set.
     ticket: str = ""
+    # How the launcher started it, so a resume starts it the same way: the
+    # flow run and flow ($EPHOR_FLOW_RUN / $EPHOR_FLOW, its OTel tags) and the
+    # MCP profile ($EPHOR_MCP_CONFIG). Optional keys, absent in older files
+    # and for anything not launched by ephor, so no schema bump.
+    flow_run: str = ""
+    flow: str = ""
+    mcp_config: str = ""
     schema_version: int = SCHEMA_VERSION
 
     def to_json(self) -> str:
@@ -108,6 +115,9 @@ class AgentState:
             provider=data.get("provider", ""),
             last_reply=data.get("last_reply", ""),
             ticket=str(data.get("ticket") or ""),
+            flow_run=str(data.get("flow_run") or ""),
+            flow=str(data.get("flow") or ""),
+            mcp_config=str(data.get("mcp_config") or ""),
             schema_version=version,
         )
 

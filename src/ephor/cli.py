@@ -1116,6 +1116,9 @@ def _cmd_resume(prefix: str) -> int:
         provider=agent.provider or "claude",
         cwd=agent.cwd,
         ticket=match.key if match else "",
+        mcp_config=agent.mcp_config,
+        run_id=agent.flow_run,
+        flow=agent.flow,
     )
     print(f"ephor: {result.message}", file=sys.stdout if result.ok else sys.stderr)
     return 0 if result.ok else 1

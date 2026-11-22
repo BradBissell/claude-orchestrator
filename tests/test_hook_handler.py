@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from ephor.config import hook_handler_path
+from ephor.state.models import AgentState
 
 HANDLER = hook_handler_path()
 # Stated independently of ephor.config on purpose: the shell handler carries
@@ -1193,3 +1194,30 @@ def test_the_state_file_is_written_before_the_wait_begins(state_env: dict[str, s
     finally:
         watcher.join()
     assert seen == [True]
+
+
+def test_the_launch_record_is_kept_for_resume(state_env: dict[str, str]) -> None:
+    sid = "launched-1"
+    launch = {
+        **state_env,
+        "EPHOR_FLOW_RUN": "DR-1.review.10-1",
+        "EPHOR_FLOW": "review",
+        "EPHOR_MCP_CONFIG": "/p/auto.json",
+    }
+    start = {"session_id": sid, "hook_event_name": "SessionStart", "cwd": "/tmp/p"}
+    assert _fire_hook(start, launch).returncode == 0
+    # A later event from a process without the variables keeps them.
+    stop = {"session_id": sid, "hook_event_name": "Stop", "cwd": "/tmp/p"}
+    assert _fire_hook(stop, state_env).returncode == 0
+    state = _read_state(state_env, sid)
+    assert (state["flow_run"], state["flow"], state["mcp_config"]) == (
+        "DR-1.review.10-1",
+        "review",
+        "/p/auto.json",
+    )
+    parsed = AgentState.from_dict(state)
+    assert (parsed.flow_run, parsed.flow, parsed.mcp_config) == (
+        "DR-1.review.10-1",
+        "review",
+        "/p/auto.json",
+    )

@@ -222,6 +222,9 @@ base_state() {
       --arg cpid "${CLAUDE_PID:-}" \
       --arg prov "$PROVIDER" \
       --arg ticket "${EPHOR_TICKET:-}" \
+      --arg frun "${EPHOR_FLOW_RUN:-}" \
+      --arg flow "${EPHOR_FLOW:-}" \
+      --arg mcp "${EPHOR_MCP_CONFIG:-}" \
       '. + {
          schema_version: $sv,
          cwd: $cwd,
@@ -231,7 +234,10 @@ base_state() {
          last_event_seq: ((.last_event_seq // 0) + 1),
          agent_pid: (if $cpid == "" then .agent_pid else ($cpid | tonumber) end),
          provider: (if $prov == "" then (.provider // "") else $prov end),
-         ticket: (if $ticket == "" then (.ticket // "") else $ticket end)
+         ticket: (if $ticket == "" then (.ticket // "") else $ticket end),
+         flow_run: (if $frun == "" then (.flow_run // "") else $frun end),
+         flow: (if $flow == "" then (.flow // "") else $flow end),
+         mcp_config: (if $mcp == "" then (.mcp_config // "") else $mcp end)
        }' "$STATE_FILE"
   else
     jq -nc \
@@ -245,6 +251,9 @@ base_state() {
       --arg cpid "${CLAUDE_PID:-}" \
       --arg prov "$PROVIDER" \
       --arg ticket "${EPHOR_TICKET:-}" \
+      --arg frun "${EPHOR_FLOW_RUN:-}" \
+      --arg flow "${EPHOR_FLOW:-}" \
+      --arg mcp "${EPHOR_MCP_CONFIG:-}" \
       '{
          schema_version: $sv,
          session_id: $sid,
@@ -264,7 +273,10 @@ base_state() {
          notification: null,
          last_summary: "",
          provider: $prov,
-         ticket: $ticket
+         ticket: $ticket,
+         flow_run: $frun,
+         flow: $flow,
+         mcp_config: $mcp
        }'
   fi
 }

@@ -474,6 +474,16 @@ spec asks):
 | `ephor.run_id` | the flow run, e.g. `DR-8222.review.10-3` (flow launches only) |
 | `ephor.flow` | the flow's name, e.g. `review` (flow launches only) |
 
+`ephor resume` (and `R` in the dashboard) reopens a session with the tags —
+and the MCP profile — it was launched with: the hook keeps them in the
+session's state file.
+
+**Claude Code's `settings.json` wins.** An `OTEL_RESOURCE_ATTRIBUTES` set in
+the `env` block of `~/.claude/settings.json` (or a project's) is applied by
+Claude Code over the process environment, so it *replaces* ephor's tags
+rather than adding to them. Set your own attributes in the shell or tmux
+environment instead, where ephor appends to them.
+
 ephor does **not** turn telemetry on. Claude Code only exports when you ask
 it to; to get cost and token metrics broken down by ticket, enable it in
 the environment the agents start from (your shell profile, or tmux's
