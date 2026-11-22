@@ -453,6 +453,24 @@ def main(argv: Sequence[str] | None = None) -> int:
 # --- list ------------------------------------------------------------------
 
 
+def _inert(value: object, width: int = 0) -> str:
+    """Untrusted text for a Rich console: control characters out, markup escaped.
+
+    State files, the event log and the findings log are written by agents
+    (or by anything that can write as you). A value printed as-is can carry
+    a terminal escape sequence (ESC, C0/C1, OSC 8 links, title changes) or
+    Rich markup — ``[/bold]`` crashes the render, ``[link=…]`` makes a
+    clickable link. ``width`` left-justifies before escaping, so the padding
+    counts what is shown.
+    """
+    from rich.markup import escape
+
+    from ephor.flows import printable
+
+    text = printable(str(value))
+    return escape(text.ljust(width) if width else text)
+
+
 def _cmd_list() -> int:
     """Print a rich table of all known sessions."""
     from rich.console import Console
@@ -483,14 +501,14 @@ def _cmd_list() -> int:
         err_cell = f"[red]{a.error_count}[/]" if a.error_count else "0"
         table.add_row(
             status_cell,
-            a.provider or "-",
-            a.project_name or "-",
+            _inert(a.provider or "-"),
+            _inert(a.project_name or "-"),
             age,
-            a.last_event,
+            _inert(a.last_event),
             str(a.tool_count),
             err_cell,
-            a.cwd,
-            a.session_id[:8],
+            _inert(a.cwd),
+            _inert(a.session_id[:8]),
         )
 
     console.print(table)
@@ -1265,11 +1283,11 @@ def _cmd_log(*, ticket: str | None, session: str | None, since: str | None, limi
     table.add_column("detail", overflow="fold")
     for event in events:
         table.add_row(
-            event.at.replace("T", " ").removesuffix("+00:00"),
-            event.ticket or "—",
-            event.session_id[:8] if event.session_id else "—",
-            str(event.kind),
-            event.detail,
+            _inert(event.at.replace("T", " ").removesuffix("+00:00")),
+            _inert(event.ticket or "—"),
+            _inert(event.session_id[:8] if event.session_id else "—"),
+            _inert(event.kind),
+            _inert(event.detail),
         )
     console.print(table)
     return 0
@@ -1455,8 +1473,8 @@ def _print_session_table(
         elif a.judged_met is False:
             verdict = " ✗"
         table.add_row(
-            a.session_id[:8],
-            a.ticket or "—",
+            _inert(a.session_id[:8]),
+            _inert(a.ticket or "—"),
             f"[{style}]{a.outcome}[/{style}]{verdict}" if style else a.outcome + verdict,
             f"#{a.pr_number}" if a.pr_number else "—",
             f"${a.equiv_cost_usd:,.2f}",
@@ -1472,7 +1490,7 @@ def _print_session_table(
     if notes:
         console.print()
         for a in notes:
-            console.print(f"  [dim]{a.session_id[:8]}[/dim] {a.judged_note}")
+            console.print(f"  [dim]{_inert(a.session_id[:8])}[/dim] {_inert(a.judged_note)}")
     console.print()
 
 
@@ -1571,7 +1589,6 @@ def _cmd_attention(*, as_json: bool) -> int:
         print("ephor: nothing is waiting on you")
         return 0
     from rich.console import Console
-    from rich.markup import escape
     from rich.table import Table
 
     console = Console(highlight=False)
@@ -1584,11 +1601,13 @@ def _cmd_attention(*, as_json: bool) -> int:
         age = _fmt_span(item.age_sec)
         table.add_row(
             str(place),
-            item.kind.lower().replace("_", " "),
-            item.ticket or "—",
+            _inert(item.kind.lower().replace("_", " ")),
+            _inert(item.ticket or "—"),
             age,
-            escape(item.reason),
-            escape(item.jump) or "[dim]—[/dim]",
+            # The reason quotes session state: a project name is a directory
+            # name, which anyone who can make a directory chose.
+            _inert(item.reason),
+            _inert(item.jump) or "[dim]—[/dim]",
         )
     console.print(table)
     return 0
@@ -1722,7 +1741,7 @@ def _print_weekly(report: WeeklyReport) -> None:
     table.add_column("per ISO week", style="dim", no_wrap=True)
     columns = [*report.weeks, report.total]
     for week in columns:
-        title = week.label + ("*" if week.partial else "")
+        title = _inert(week.label + ("*" if week.partial else ""))
         # Folded, not ellipsized: four weeks and a total outgrow 80 columns,
         # and a figure cut to "3.0d / 4…" is worse than one on two lines.
         table.add_column(title, overflow="fold")
@@ -1769,12 +1788,12 @@ def _print_weekly(report: WeeklyReport) -> None:
             "[bold]cycle time by lane[/bold] [dim]p50 / p85, visits that left a lane[/dim]"
         )
         for lane, values in report.lanes.items():
-            console.print(f"  {lane:<16} {_fmt_spread(values, _fmt_span)}")
+            console.print(f"  {_inert(lane, 16)} {_fmt_spread(values, _fmt_span)}")
     if report.close_reasons:
         console.print()
         console.print("[bold]closed without merging[/bold] [dim]`ephor work close-reason`[/dim]")
         for reason, count in report.close_reasons.items():
-            console.print(f"  {reason:<16} {count}")
+            console.print(f"  {_inert(reason, 16)} {count}")
     for title, groups in (("by reviewer", report.reviewers), ("by label", report.labels)):
         if not groups:
             continue
@@ -1786,7 +1805,7 @@ def _print_weekly(report: WeeklyReport) -> None:
             grid.add_column(header, no_wrap=True)
         for name, item in groups.items():
             grid.add_row(
-                f"  {name}",
+                f"  {_inert(name)}",
                 f"{item.findings} [dim]({item.blocking} blocking)[/dim]",
                 _fmt_rate(item.fixed_rate, item.fixed, item.resolved),
                 _fmt_rate(item.dismissed_rate, item.dismissed, item.resolved),
@@ -1801,11 +1820,11 @@ def _print_weekly(report: WeeklyReport) -> None:
             "(human / bot comments)[/dim]"
         )
         for name, count in report.unmatched.items():
-            console.print(f"  {name:<32} {count}")
+            console.print(f"  {_inert(name, 32)} {count}")
     console.print()
     console.print("[dim]$ is equivalent API cost at list price — not a bill.[/dim]")
     for note in report.notes:
-        console.print(f"[yellow]note[/yellow] {note}")
+        console.print(f"[yellow]note[/yellow] {_inert(note)}")
 
 
 def _cmd_work(*, prune: bool) -> int:
@@ -1838,10 +1857,10 @@ def _cmd_work(*, prune: bool) -> int:
         active = sum(1 for sid in item.session_ids if sid in live)
         pr = f"#{item.pr_number} {item.pr_state.lower()}" if item.pr_number else "—"
         table.add_row(
-            item.key,
-            item.branch or "—",
+            _inert(item.key),
+            _inert(item.branch or "—"),
             pr,
-            item.jira_status or "—",
+            _inert(item.jira_status or "—"),
             f"{active} live / {len(item.session_ids)}",
             item.last_seen.replace("T", " ").removesuffix("+00:00"),
         )

@@ -60,6 +60,7 @@ from pathlib import Path
 from typing import Any
 
 from ephor.config import state_dir
+from ephor.flows import printable
 
 FINDINGS_FILE = "review-findings.ndjson"
 # An explicit path wins, for a writer configured somewhere other than the
@@ -139,7 +140,13 @@ class FindingsLog:
 
 
 def _text(value: object) -> str:
-    return " ".join(value.split()) if isinstance(value, str) else ""
+    """A string field, with control characters (ESC, C0/C1, OSC) and runs of space removed.
+
+    The file is written by review agents; whatever reads a finding back —
+    ``ephor audit --weekly`` prints reviewer and label names — must not be
+    handed a terminal escape sequence.
+    """
+    return printable(value) if isinstance(value, str) else ""
 
 
 def _int(value: object) -> int | None:
