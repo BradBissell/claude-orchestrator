@@ -2201,6 +2201,19 @@ def test_an_awaiting_run_whose_flow_changed_expires_before_it_can_be_approved(
     assert (run.state, run.reason) == (RunState.EXPIRED, flows_tick.FLOW_CHANGED)
 
 
+def test_an_awaiting_run_expires_when_the_flows_default_mcp_config_changes(
+    world: World,
+) -> None:
+    config = _config(REVIEW, mcp_config="/a.json")
+    _baseline(world, config)
+    _move_to_review(world, config, T0 + timedelta(minutes=1))
+    assert _only_run().state is RunState.AWAITING_CONFIRM
+    # The approval would be for an agent with another set of MCP servers.
+    world.tick(_config(REVIEW, mcp_config="/b.json"), T0 + timedelta(minutes=2))
+    run = _only_run()
+    assert (run.state, run.reason) == (RunState.EXPIRED, flows_tick.FLOW_CHANGED)
+
+
 def test_a_start_run_never_approved_does_not_launch(world: World, repo: Path) -> None:
     config = _config(REVIEW, repos={"DR": str(repo)})
     _baseline(world, config)

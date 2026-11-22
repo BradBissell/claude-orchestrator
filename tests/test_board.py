@@ -12,6 +12,8 @@ from ephor.board import Assignee, Mode, Trigger
 from ephor.config import config_dir
 from ephor.work_items import WorkItem
 
+_FLOWS = board.FlowSettings()
+
 _EXAMPLE = """
 [board]
 projects = ["DR"]
@@ -676,7 +678,7 @@ def test_from_and_jql_are_part_of_the_fingerprint_only_when_set() -> None:
     assert len({plain.fingerprint, narrowed.fingerprint, filtered.fingerprint}) == 3
     # repo is what the rule runs, so it is part of the action instead.
     moved = board.FlowRule(name="r", trigger=Trigger.ON_ENTER, value="QA", command="x", repo="/x")
-    assert moved.action_fingerprint != plain.action_fingerprint
+    assert moved.action_fingerprint(_FLOWS) != plain.action_fingerprint(_FLOWS)
 
 
 def test_max_commands_per_hour_has_a_generous_default_and_parses() -> None:
@@ -800,9 +802,26 @@ def test_mcp_config_on_a_non_claude_flow_is_a_warning() -> None:
 def test_a_flows_own_mcp_config_is_part_of_what_it_runs() -> None:
     plain = board.FlowRule(name="r", trigger=Trigger.ON_ENTER, value="QA", start="/a")
     narrowed = replace(plain, mcp_config="/a.json")
-    assert plain.action_fingerprint != narrowed.action_fingerprint
+    assert plain.action_fingerprint(_FLOWS) != narrowed.action_fingerprint(_FLOWS)
     # A rule without one keeps the fingerprint it had before the key existed.
-    assert plain.action_fingerprint == replace(plain, mcp_config="").action_fingerprint
+    assert plain.action_fingerprint(_FLOWS) == "fbce370bd7f485e6"
+
+
+def test_the_flows_default_mcp_config_is_part_of_what_an_inheriting_flow_runs() -> None:
+    plain = board.FlowRule(name="r", trigger=Trigger.ON_ENTER, value="QA", start="/a")
+    a = board.FlowSettings(mcp_config="/a.json")
+    b = board.FlowSettings(mcp_config="/b.json")
+    # Inheriting the default is the same as naming it.
+    assert plain.action_fingerprint(a) == replace(plain, mcp_config="/a.json").action_fingerprint(
+        _FLOWS
+    )
+    assert plain.action_fingerprint(a) != plain.action_fingerprint(b)
+    # A flow with its own profile does not care what the default is.
+    own = replace(plain, mcp_config="/own.json")
+    assert own.action_fingerprint(a) == own.action_fingerprint(b)
+    # A command flow takes no profile at all.
+    command = board.FlowRule(name="r", trigger=Trigger.ON_ENTER, value="QA", command="x")
+    assert command.action_fingerprint(a) == command.action_fingerprint(_FLOWS)
 
 
 def test_max_awaiting_human_defaults_off_and_accepts_zero() -> None:

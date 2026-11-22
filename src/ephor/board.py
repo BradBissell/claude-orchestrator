@@ -309,23 +309,26 @@ class FlowRule:
         canonical = json.dumps(parts, separators=(",", ":"))
         return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
-    @property
-    def action_fingerprint(self) -> str:
-        """Identity of *what this rule runs*: kind, template, provider, worktree.
+    def action_fingerprint(self, flows: FlowSettings) -> str:
+        """Identity of *what this rule runs*: kind, template, provider, worktree, MCP profile.
 
         The other half of :attr:`fingerprint`. A run records it when it is
         created, and the tick refuses to launch a run whose rule now runs
         something else — an approval is for the flow that was shown, and an
         auto ``command =`` run must never come out the other side of an edit
-        as an unconfirmed agent launch.
+        as an unconfirmed agent launch. ``flows`` supplies the defaults the
+        rule launches with: the MCP profile is the effective one, so editing
+        ``[flows] mcp_config`` expires the pending runs that inherit it.
         """
+        mcp_config = effective_mcp_config(self, flows)
         canonical = json.dumps(
             ["start" if self.launches_agent else "command", self.template, self.provider]
             + ([self.worktree] if self.launches_agent else [])
             + ([["repo", self.repo]] if self.repo else [])
-            # Only when set, like repo: a rule without one keeps its old
-            # fingerprint, and its pending runs stay valid across the upgrade.
-            + ([["mcp_config", self.mcp_config]] if self.mcp_config else []),
+            # Only when set, like repo: a rule that launches without one
+            # keeps its old fingerprint, and its pending runs stay valid
+            # across the upgrade.
+            + ([["mcp_config", mcp_config]] if mcp_config else []),
             separators=(",", ":"),
         )
         return hashlib.sha256(canonical.encode()).hexdigest()[:16]

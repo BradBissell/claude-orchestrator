@@ -202,7 +202,7 @@ which repo to ask `gh` about.
 | `queue_ttl` | `"3d"` | How long an approved agent run may wait in the queue for a slot before it expires (`queued past queue_ttl`). Used instead of `confirm_ttl` while the run is queued. |
 | `pr_interval` | `"5m"` | Minimum spacing between rounds of `gh` lookups for `on_pr` rules. |
 | `settle` | `"10m"` | How long a session must be continuously idle for `on_session = "idle"`. |
-| `mcp_config` | `""` | A Claude Code MCP profile (an `--mcp-config` JSON file, absolute or `~`) for every `start =` flow that doesn't set its own. The agent is launched with `--strict-mcp-config --mcp-config <path>` and `ENABLE_CLAUDEAI_MCP_SERVERS=false`, so the profile is its *only* source of MCP servers. Claude only: other providers ignore it, and `ephor flows check` warns. |
+| `mcp_config` | `""` | A Claude Code MCP profile (an `--mcp-config` JSON file, absolute or `~`) for every `start =` flow that doesn't set its own. The agent is launched with `--strict-mcp-config --mcp-config <path>` and `ENABLE_CLAUDEAI_MCP_SERVERS=false`, so the profile is its *only* source of MCP servers. Claude only: other providers ignore it, and `ephor flows check` warns. Like a flow's own `mcp_config`, it is part of what every flow inheriting it runs: editing it expires their pending runs. |
 
 Durations are `"90s"`, `"30m"`, `"1h30m"`, `"2d"`, or a number of seconds.
 

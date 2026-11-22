@@ -99,7 +99,7 @@ from pathlib import Path
 from typing import Any
 
 from ephor import eventlog, github, jira_api, work_items
-from ephor.board import Assignee, BoardConfig, FlowRule, Mode, Trigger
+from ephor.board import Assignee, BoardConfig, FlowRule, FlowSettings, Mode, Trigger
 from ephor.constants import AgentStatus
 from ephor.filelock import locked
 from ephor.flows import flows_dir, printable, runners, runs, triggers
@@ -599,9 +599,9 @@ def _tick_locked(
                 moves = [m for m in moves if m.key in passing]
                 fired = [e for e in fired if e.key in passing]
             for move in moves:
-                _create_run(ledger, rule, move, snap.tickets[move.key], stale=stale)
+                _create_run(ledger, config, rule, move, snap.tickets[move.key], stale=stale)
             for event in fired:
-                _create_event_run(ledger, rule, event, snap.tickets[event.key], stale=stale)
+                _create_event_run(ledger, config, rule, event, snap.tickets[event.key], stale=stale)
         snap = replace(snap, rules_seen=tuple(sorted({r.fingerprint for r in rules})))
 
     # A session observation that is not running (no on_session rule in
@@ -853,7 +853,13 @@ def _generation(rule: FlowRule, move: Transition) -> str:
 
 
 def _create_run(
-    ledger: _Ledger, rule: FlowRule, move: Transition, record: TicketState, *, stale: bool
+    ledger: _Ledger,
+    config: BoardConfig,
+    rule: FlowRule,
+    move: Transition,
+    record: TicketState,
+    *,
+    stale: bool,
 ) -> None:
     generation = _generation(rule, move)
     run_id = runs.make_run_id(move.key, rule.name, generation)
@@ -875,7 +881,7 @@ def _create_run(
         stale=stale,
         reason="stale: created after a gap in ticks" if stale else "",
         kind="start" if rule.launches_agent else "command",
-        action=rule.action_fingerprint,
+        action=rule.action_fingerprint(config.flows),
         title=record.title,
         from_status=move.from_status,
         to_status=move.to_status,
@@ -889,7 +895,13 @@ def _create_run(
 
 
 def _create_event_run(
-    ledger: _Ledger, rule: FlowRule, event: TriggerEvent, record: TicketState, *, stale: bool
+    ledger: _Ledger,
+    config: BoardConfig,
+    rule: FlowRule,
+    event: TriggerEvent,
+    record: TicketState,
+    *,
+    stale: bool,
 ) -> None:
     run_id = runs.make_run_id(event.key, rule.name, event.generation)
     if not runs.valid_run_id(run_id):
@@ -910,7 +922,7 @@ def _create_event_run(
         stale=stale,
         reason="stale: created after a gap in ticks" if stale else "",
         kind="start" if rule.launches_agent else "command",
-        action=rule.action_fingerprint,
+        action=rule.action_fingerprint(config.flows),
         title=record.title,
         # The ticket's status when the event fired: what {status} renders as.
         to_status=record.status,
@@ -1024,7 +1036,7 @@ def _held_too_long(run: Run, config: BoardConfig, now: datetime) -> bool:
 FLOW_CHANGED = "flow changed since this run was created"
 
 
-def _rule_changed(run: Run, rule: FlowRule, *, approved_needed: bool) -> str:
+def _rule_changed(run: Run, rule: FlowRule, flows: FlowSettings, *, approved_needed: bool) -> str:
     """Why ``rule`` is no longer the flow that created ``run``, or "".
 
     A run launches what its rule says *now*, so a run made by one rule must
@@ -1037,7 +1049,7 @@ def _rule_changed(run: Run, rule: FlowRule, *, approved_needed: bool) -> str:
     kind = "start" if rule.launches_agent else "command"
     if run.kind and run.kind != kind:
         return FLOW_CHANGED
-    if run.action and run.action != rule.action_fingerprint:
+    if run.action and run.action != rule.action_fingerprint(flows):
         return FLOW_CHANGED
     needs_yes = rule.launches_agent or rule.mode is Mode.CONFIRM
     if approved_needed and needs_yes and not run.approved_at:
@@ -1068,7 +1080,7 @@ def _tend_awaiting(
         rule = config.rule(run.flow)
         if rule is None:
             _cancel(ledger, run, RunState.EXPIRED, "flow no longer in board.toml")
-        elif changed := _rule_changed(run, rule, approved_needed=False):
+        elif changed := _rule_changed(run, rule, config.flows, approved_needed=False):
             # Approving it now would approve something nobody was shown.
             _cancel(ledger, run, RunState.EXPIRED, changed)
 
@@ -1258,7 +1270,7 @@ def _dispatch_one(
     if rule is None:
         _cancel(ledger, run, RunState.EXPIRED, "flow no longer in board.toml")
         return
-    changed = _rule_changed(run, rule, approved_needed=True)
+    changed = _rule_changed(run, rule, config.flows, approved_needed=True)
     if changed:
         _cancel(ledger, run, RunState.EXPIRED, changed)
         return
