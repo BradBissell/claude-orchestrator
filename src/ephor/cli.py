@@ -906,6 +906,13 @@ def _cmd_doctor(*, provider: str = "all") -> int:
         for problem in flows_cli.mcp_config_problems(config):
             warn("board", problem)
 
+    # Informational: where the review skills append their findings, so a
+    # writer pointed somewhere else is visible here rather than as an empty
+    # `ephor audit --weekly` section.
+    from ephor import review_findings
+
+    ok("review findings", review_findings.describe())
+
     # Render results.
     icons = {"ok": "[ ok ]", "warn": "[warn]", "fail": "[FAIL]"}
     fails = sum(1 for level, _, _ in checks if level == "fail")
