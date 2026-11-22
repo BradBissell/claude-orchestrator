@@ -390,7 +390,9 @@ class FlowRule:
         ``EPHOR_FLOW_PAYLOAD``, so ``"$EPHOR_FLOW_TITLE"`` is always safe.
         A ``start =`` prompt is quoted as a whole by the launcher instead,
         and validation makes it begin with literal text, so ticket text can
-        never be read as a command-line option.
+        never be read as a command-line option; each value is flattened to
+        one line without control characters and capped
+        (:func:`_prompt_value`), as ``[board] start_prompt`` values are.
         """
         values = {
             "ticket": ticket,
@@ -404,6 +406,11 @@ class FlowRule:
         }
         if self.command:
             values = {k: shlex.quote(v) for k, v in values.items()}
+        else:
+            # An agent prompt: the same treatment as [board] start_prompt —
+            # one line, no control characters, capped — so a ticket title
+            # cannot open an instruction of its own on a fresh line.
+            values = {k: _prompt_value(v) for k, v in values.items()}
         return self.template.format_map(values)
 
 
