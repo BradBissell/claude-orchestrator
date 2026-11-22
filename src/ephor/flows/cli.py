@@ -641,7 +641,7 @@ def mcp_config_problems(config: board.BoardConfig) -> list[str]:
     after the board must not invalidate the board in between.
     """
     from ephor import profiles
-    from ephor.launcher import supports_mcp_config
+    from ephor.launcher import supports_mcp_config, supports_settings
 
     found: list[str] = []
     for rule in config.rules:
@@ -653,6 +653,12 @@ def mcp_config_problems(config: board.BoardConfig) -> list[str]:
             found.append(
                 f"[[flow]] {rule.name}: mcp_config {problem} — its runs would fail at launch"
             )
+    for rule in config.rules:
+        if not supports_settings(rule.provider):
+            continue
+        _, problem = profiles.settings_json(board.effective_settings(rule, config.flows))
+        if problem:
+            found.append(f"[[flow]] {rule.name}: {problem} — its runs would fail at launch")
     return found
 
 

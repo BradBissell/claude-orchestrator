@@ -227,6 +227,7 @@ base_state() {
       --arg frun "${EPHOR_FLOW_RUN:-}" \
       --arg flow "${EPHOR_FLOW:-}" \
       --arg mcp "${EPHOR_MCP_CONFIG:-}" \
+      --arg sprof "${EPHOR_SETTINGS_PROFILES:-}" \
       '. + {
          schema_version: $sv,
          cwd: $cwd,
@@ -239,7 +240,8 @@ base_state() {
          ticket: (if $ticket == "" then (.ticket // "") else $ticket end),
          flow_run: (if $frun == "" then (.flow_run // "") else $frun end),
          flow: (if $flow == "" then (.flow // "") else $flow end),
-         mcp_config: (if $mcp == "" then (.mcp_config // "") else $mcp end)
+         mcp_config: (if $mcp == "" then (.mcp_config // "") else $mcp end),
+         settings_profiles: (if $sprof == "" then (.settings_profiles // "") else $sprof end)
        }' "$STATE_FILE"
   else
     jq -nc \
@@ -256,6 +258,7 @@ base_state() {
       --arg frun "${EPHOR_FLOW_RUN:-}" \
       --arg flow "${EPHOR_FLOW:-}" \
       --arg mcp "${EPHOR_MCP_CONFIG:-}" \
+      --arg sprof "${EPHOR_SETTINGS_PROFILES:-}" \
       '{
          schema_version: $sv,
          session_id: $sid,
@@ -278,7 +281,8 @@ base_state() {
          ticket: $ticket,
          flow_run: $frun,
          flow: $flow,
-         mcp_config: $mcp
+         mcp_config: $mcp,
+         settings_profiles: $sprof
        }'
   fi
 }

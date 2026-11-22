@@ -121,6 +121,20 @@ def _build_parser() -> argparse.ArgumentParser:
         "(--strict-mcp-config, claude.ai connectors off)",
     )
     start_p.add_argument(
+        "--settings",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="claude only, repeatable: merge these Claude Code settings files (later wins) "
+        "and launch with the result as --settings",
+    )
+    start_p.add_argument(
+        "--sandbox",
+        action="store_true",
+        help="claude only: add ~/.claude/settings-profiles/sandbox.json to --settings "
+        "(first, so later --settings win)",
+    )
+    start_p.add_argument(
         "--dry-run", action="store_true", help="Show what would happen; touch nothing"
     )
 
@@ -134,6 +148,14 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Trust this MCP profile when the session recorded it "
         "(board.toml's profiles are always trusted)",
+    )
+    resume_p.add_argument(
+        "--settings",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Repeatable: trust this settings file when the session recorded it "
+        "(board.toml's and the sandbox profile are always trusted)",
     )
 
     log_p = subparsers.add_parser("log", help="Replay logged session and work events")
@@ -348,9 +370,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             launch_agent=not args.no_agent,
             dry_run=bool(args.dry_run),
             mcp_config=args.mcp_config,
+            settings=args.settings,
+            sandbox=bool(args.sandbox),
         )
     if args.command == "resume":
-        return _cmd_resume(args.sid, mcp_config=args.mcp_config)
+        return _cmd_resume(args.sid, mcp_config=args.mcp_config, settings=args.settings)
     if args.command == "log":
         return _cmd_log(
             ticket=args.ticket,
@@ -1063,6 +1087,8 @@ def _cmd_start(
     launch_agent: bool = True,
     dry_run: bool,
     mcp_config: str = "",
+    settings: list[str] | None = None,
+    sandbox: bool = False,
 ) -> int:
     """Create the worktree, open the window, launch the agent.
 
@@ -1074,6 +1100,8 @@ def _cmd_start(
     with a narrow MCP profile must not quietly start with every server
     instead. For a provider other than claude it is ignored, with a warning.
     It must also be yours and writable by nobody else (see :mod:`ephor.profiles`).
+    ``--settings`` files (and ``--sandbox``'s profile) follow the same rules
+    and are merged into one ``--settings`` JSON value.
     """
     from ephor import launcher, profiles
 
@@ -1096,6 +1124,30 @@ def _cmd_start(
             return 1
         else:
             mcp_config = str(Path(mcp_config).expanduser().resolve())
+    # The sandbox first, so a later --settings can refine it.
+    sandbox_profile = [profiles.SANDBOX_PROFILE] if sandbox else []
+    settings = list(dict.fromkeys([*sandbox_profile, *(settings or [])]))
+    if settings and not launch_agent:
+        print(
+            "ephor: --settings/--sandbox configure an agent; --no-agent launches no agent",
+            file=sys.stderr,
+        )
+        return 2
+    if settings and not launcher.supports_settings(provider):
+        print(
+            f"ephor: warning: --settings/--sandbox are ignored for provider {provider!r} "
+            "(only claude takes --settings)",
+            file=sys.stderr,
+        )
+        settings = []
+    if settings:
+        # Missing, foreign-owned, writable by others or not JSON: refuse,
+        # rather than launch without the profile that was asked for.
+        _, problem = profiles.settings_json(settings)
+        if problem:
+            print(f"ephor: {problem}", file=sys.stderr)
+            return 1
+        settings = [str(Path(p).expanduser().resolve()) for p in settings]
 
     result = launcher.start(
         ticket,
@@ -1107,6 +1159,7 @@ def _cmd_start(
         launch_agent=launch_agent,
         dry_run=dry_run,
         mcp_config=mcp_config,
+        settings=settings,
     )
     stream = sys.stdout if result.ok else sys.stderr
     print(f"ephor: {result.message}", file=stream)
@@ -1133,12 +1186,13 @@ def _resolve_sid(prefix: str) -> AgentState | None:
     return None
 
 
-def _cmd_resume(prefix: str, *, mcp_config: str = "") -> int:
+def _cmd_resume(prefix: str, *, mcp_config: str = "", settings: list[str] | None = None) -> int:
     """Reopen a session in a fresh tmux window.
 
     ``mcp_config`` trusts one more MCP profile than board.toml names, for a
     session launched with ``ephor start --mcp-config``: the profile recorded
-    in a state file is replayed only when it is one of those.
+    in a state file is replayed only when it is one of those. ``settings``
+    does the same for ``ephor start --settings`` files.
     """
     from ephor import jira, launcher
 
@@ -1154,7 +1208,8 @@ def _cmd_resume(prefix: str, *, mcp_config: str = "") -> int:
         mcp_config=agent.mcp_config,
         run_id=agent.flow_run,
         flow=agent.flow,
-        trusted_profiles=(mcp_config,) if mcp_config else (),
+        trusted_profiles=(*([mcp_config] if mcp_config else []), *(settings or [])),
+        settings=agent.settings_profiles,
     )
     print(f"ephor: {result.message}", file=sys.stdout if result.ok else sys.stderr)
     return 0 if result.ok else 1

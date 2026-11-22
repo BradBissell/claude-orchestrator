@@ -52,6 +52,17 @@ settle = "10m"             # how long a session must sit idle for on_session = "
 # --strict-mcp-config --mcp-config <path> and no claude.ai connectors. A flow
 # can set its own mcp_config. `ephor flows check` errors if the file is missing.
 # mcp_config = "~/.claude/mcp-profiles/autonomous.json"
+# Claude Code settings files for every start= flow (claude only), merged in
+# order — objects deep-merged, lists concatenated, later scalars win — and
+# passed as one --settings '<json>'. A flow's own `settings` come after these.
+# `sandbox = true` puts ~/.claude/settings-profiles/sandbox.json first. Each
+# file must exist, be yours and not be group/world-writable (chmod 600), or
+# the run fails rather than launch without it. Editing one expires pending runs.
+# sandbox = false
+# settings = ["~/.claude/settings-profiles/no-web.json"]
+# Extra environment variables agents don't inherit, on top of the Jira,
+# Atlassian and ntfy tokens ephor always strips from agent launches.
+# env_drop = ["GH_TOKEN"]
 
 # Offer a review session when one of your tickets lands in Peer Review.
 # Agent flows (start =) are always confirm-only: approve with `f` then `y`
@@ -61,6 +72,7 @@ name = "review"
 on_enter = "Peer Review"
 start = "/review-pr {ticket}"
 worktree = false           # run in the ticket's worktree, else the repo root
+# settings = ["~/.claude/settings-profiles/sandbox.json"]  # this flow only
 
 # Hand implementation off to a review as soon as a PR is opened. Waits
 # (blocked) until the session that opened the PR has finished, or has sat

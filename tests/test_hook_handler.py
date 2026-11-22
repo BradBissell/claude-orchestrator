@@ -1231,3 +1231,14 @@ def test_the_launch_record_is_kept_for_resume(state_env: dict[str, str]) -> None
         "review",
         "/p/auto.json",
     )
+
+
+def test_the_hook_keeps_the_settings_profiles_a_launch_declared(state_env: dict[str, str]) -> None:
+    sid = "sess-settings"
+    launch = {**state_env, "EPHOR_SETTINGS_PROFILES": '["/p/sandbox.json","/p/x.json"]'}
+    start = {"session_id": sid, "hook_event_name": "SessionStart", "cwd": "/tmp/p"}
+    assert _fire_hook(start, launch).returncode == 0
+    stop = {"session_id": sid, "hook_event_name": "Stop", "cwd": "/tmp/p"}
+    assert _fire_hook(stop, state_env).returncode == 0
+    parsed = AgentState.from_dict(_read_state(state_env, sid))
+    assert parsed.settings_profiles == ("/p/sandbox.json", "/p/x.json")

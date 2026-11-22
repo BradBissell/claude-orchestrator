@@ -168,6 +168,7 @@ class FakeLaunch:
         extra_env: dict[str, str] | None,
         mcp_config: str = "",
         flow: str = "",
+        settings: tuple[str, ...] = (),
     ) -> StartResult:
         self.starts.append(
             {
@@ -183,6 +184,7 @@ class FakeLaunch:
                 "extra_env": extra_env,
                 "mcp_config": mcp_config,
                 "flow": flow,
+                "settings": settings,
             }
         )
         if self.fail:

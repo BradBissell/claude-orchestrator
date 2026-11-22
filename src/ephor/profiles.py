@@ -22,11 +22,12 @@ expires the pending runs that were approved against its old contents.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import stat
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # board imports launcher, which imports this module
     from ephor.board import BoardConfig
@@ -35,6 +36,11 @@ if TYPE_CHECKING:  # board imports launcher, which imports this module
 # than "": a profile that vanished must change the fingerprint, not fall back
 # to the fingerprint of a rule with no profile at all.
 UNREADABLE = "unreadable"
+
+# What `--sandbox` and `[flows] sandbox = true` launch with. A fixed path ephor
+# chose, not one a state file can choose, so resume trusts it like a
+# configured profile (it still has to pass file_problem).
+SANDBOX_PROFILE = "~/.claude/settings-profiles/sandbox.json"
 
 
 def normalize(path: str) -> str:
@@ -83,12 +89,13 @@ def configured(config: BoardConfig | None = None) -> frozenset[str]:
     cfg = config if config is not None else board.load()
     if cfg is None:
         return frozenset()
-    named: set[str] = set()
+    named: set[str] = set(cfg.flows.settings)
     if cfg.flows.mcp_config:
         named.add(cfg.flows.mcp_config)
     for rule in cfg.rules:
         if rule.mcp_config:
             named.add(rule.mcp_config)
+        named.update(rule.settings)
     return frozenset(normalize(p) for p in named)
 
 
@@ -101,6 +108,59 @@ def resume_problem(path: str, allowed: Iterable[str]) -> str:
     if normalize(path) not in {normalize(p) for p in allowed}:
         return (
             f"{path} is not a profile board.toml names — "
-            "pass it explicitly to trust it (e.g. --mcp-config PATH)"
+            "pass it explicitly to trust it (--mcp-config PATH / --settings PATH)"
         )
     return file_problem(path)
+
+
+# --- settings profiles ------------------------------------------------------------
+#
+# Claude Code takes one --settings value, a file or a JSON string. ephor lets a
+# launch name several files (the sandbox, a permissions profile, a flow's own
+# tweaks) and hands claude their merge as one JSON string.
+
+
+def merge(base: Any, override: Any) -> Any:
+    """``override`` deep-merged onto ``base``.
+
+    Objects merge key by key, recursively; arrays concatenate with duplicates
+    dropped (first occurrence kept); anything else — a scalar, or two values
+    of different kinds — is ``override``.
+    """
+    if isinstance(base, dict) and isinstance(override, dict):
+        merged = dict(base)
+        for key, value in override.items():
+            merged[key] = merge(merged[key], value) if key in merged else value
+        return merged
+    if isinstance(base, list) and isinstance(override, list):
+        out: list[Any] = []
+        seen: set[str] = set()
+        for item in (*base, *override):
+            key = json.dumps(item, sort_keys=True)
+            if key not in seen:
+                seen.add(key)
+                out.append(item)
+        return out
+    return override
+
+
+def settings_json(paths: Sequence[str]) -> tuple[str, str]:
+    """``(merged JSON, problem)`` for the settings files ``paths``, in merge order.
+
+    Each must pass :func:`file_problem` and hold a JSON object. On any
+    problem the JSON is "" — a missing or unsafe profile refuses the launch,
+    it is never silently dropped.
+    """
+    merged: dict[str, Any] = {}
+    for path in paths:
+        problem = file_problem(path)
+        if problem:
+            return "", f"settings {problem}"
+        try:
+            doc = json.loads(Path(normalize(path)).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+            return "", f"settings {path} is not valid JSON ({exc})"
+        if not isinstance(doc, dict):
+            return "", f"settings {path} is not a JSON object"
+        merged = merge(merged, doc)
+    return json.dumps(merged, separators=(",", ":"), sort_keys=True), ""

@@ -242,6 +242,11 @@ class FlowSettings:
     # Environment variables every agent launch unsets, on top of
     # launcher.DEFAULT_ENV_DROP (the Jira/Atlassian/ntfy tokens).
     env_drop: tuple[str, ...] = ()
+    # Claude Code settings files (--settings) every start= flow launches
+    # with, merged in order; a flow's own settings come after these.
+    settings: tuple[str, ...] = ()
+    # Add the sandbox profile (profiles.SANDBOX_PROFILE) in front of them.
+    sandbox: bool = False
 
 
 @dataclass(frozen=True)
@@ -267,6 +272,8 @@ class FlowRule:
     repo: str = ""
     # start= only: this flow's MCP profile, over [flows] mcp_config.
     mcp_config: str = ""
+    # start= only: settings files merged after [flows] settings.
+    settings: tuple[str, ...] = ()
 
     @property
     def launches_agent(self) -> bool:
@@ -329,6 +336,7 @@ class FlowRule:
         from ephor import profiles
 
         mcp_config = effective_mcp_config(self, flows)
+        settings = effective_settings(self, flows)
         canonical = json.dumps(
             ["start" if self.launches_agent else "command", self.template, self.provider]
             + ([self.worktree] if self.launches_agent else [])
@@ -341,6 +349,13 @@ class FlowRule:
             + (
                 [["mcp_config", mcp_config, profiles.content_hash(mcp_config)]]
                 if mcp_config
+                else []
+            )
+            # Each settings file with its contents, in merge order: a
+            # sandbox loosened after approval must not launch.
+            + (
+                [["settings", *([p, profiles.content_hash(p)] for p in settings)]]
+                if settings
                 else []
             ),
             separators=(",", ":"),
@@ -568,6 +583,7 @@ def parse(data: Mapping[str, Any], *, path: Path | None = None) -> BoardConfig:
     rules = _parse_rules(data.get("flow", []), flow_errors)
     warnings = status_warnings(board, rules) if not board_errors else []
     warnings.extend(mcp_warnings(flows, rules))
+    warnings.extend(settings_warnings(flows, rules))
 
     return BoardConfig(
         path=path or board_path(),
@@ -826,6 +842,8 @@ def _parse_flow_settings(raw: object, errors: list[str]) -> FlowSettings:
         "tmux_session",
         "mcp_config",
         "env_drop",
+        "settings",
+        "sandbox",
         "max_awaiting_human",
         *_FLOW_INT_FIELDS,
         *_FLOW_DURATION_FIELDS,
@@ -857,6 +875,17 @@ def _parse_flow_settings(raw: object, errors: list[str]) -> FlowSettings:
             errors.append("[flows] env_drop must be a list of environment variable names")
         else:
             values["env_drop"] = tuple(names)
+
+    if "settings" in raw:
+        settings = _settings_value(raw["settings"], "[flows]", errors)
+        if settings is not None:
+            values["settings"] = settings
+
+    if "sandbox" in raw:
+        if not isinstance(raw["sandbox"], bool):
+            errors.append("[flows] sandbox must be true or false")
+        else:
+            values["sandbox"] = raw["sandbox"]
 
     if "max_awaiting_human" in raw:
         limit = raw["max_awaiting_human"]
@@ -907,6 +936,23 @@ def _mcp_config_value(raw: object, where: str, errors: list[str]) -> str | None:
     return value
 
 
+def _settings_value(raw: object, where: str, errors: list[str]) -> tuple[str, ...] | None:
+    """``settings`` as a tuple of paths (``~`` kept), or None after recording the error.
+
+    One path or a list of them, each absolute or ``~``, like ``mcp_config``.
+    Whether they exist is ``ephor flows check``'s question.
+    """
+    items = [raw] if isinstance(raw, str) else raw
+    if not isinstance(items, list) or not all(isinstance(i, str) and i.strip() for i in items):
+        errors.append(f"{where} settings must be a path or a list of paths to settings JSON files")
+        return None
+    paths = tuple(i.strip() for i in items)
+    if any(not Path(p).expanduser().is_absolute() for p in paths):
+        errors.append(f"{where} settings must be absolute paths (or start with ~)")
+        return None
+    return paths
+
+
 def mcp_warnings(flows: FlowSettings, rules: tuple[FlowRule, ...]) -> list[str]:
     """``mcp_config`` that a flow's provider will ignore (it is Claude Code's flag only)."""
     from ephor.launcher import supports_mcp_config
@@ -926,6 +972,34 @@ def mcp_warnings(flows: FlowSettings, rules: tuple[FlowRule, ...]) -> list[str]:
                 f"{rule.provider!r} (only claude takes an MCP profile)"
             )
     return found
+
+
+def settings_warnings(flows: FlowSettings, rules: tuple[FlowRule, ...]) -> list[str]:
+    """Settings files that a flow's provider will ignore (``--settings`` is Claude Code's)."""
+    from ephor.launcher import supports_settings
+
+    return [
+        f"[[flow]] {rule.name}: settings (and [flows] sandbox) are ignored for provider "
+        f"{rule.provider!r} (only claude takes --settings)"
+        for rule in rules
+        if rule.launches_agent
+        and not supports_settings(rule.provider)
+        and effective_settings(rule, flows)
+    ]
+
+
+def effective_settings(rule: FlowRule, flows: FlowSettings) -> tuple[str, ...]:
+    """The settings files ``rule`` launches with, in merge order (later wins).
+
+    The sandbox profile when ``[flows] sandbox`` is on, then ``[flows]
+    settings``, then the flow's own. Nothing for a ``command =`` flow.
+    """
+    if not rule.launches_agent:
+        return ()
+    from ephor.profiles import SANDBOX_PROFILE
+
+    ordered = ([SANDBOX_PROFILE] if flows.sandbox else []) + [*flows.settings, *rule.settings]
+    return tuple(dict.fromkeys(ordered))
 
 
 def effective_mcp_config(rule: FlowRule, flows: FlowSettings) -> str:
@@ -950,6 +1024,7 @@ _RULE_KEYS = frozenset(
         "jql",
         "repo",
         "mcp_config",
+        "settings",
         *map(str, Trigger),
     }
 )
@@ -1035,11 +1110,16 @@ def _parse_rule(index: int, entry: object, errors: list[str]) -> FlowRule | None
 
     provider = entry.get("provider", "claude")
     worktree = entry.get("worktree", False)
-    if command and ("provider" in entry or "worktree" in entry or "mcp_config" in entry):
-        errors.append(f"{where}: provider, worktree and mcp_config apply only to start= flows")
+    if command and any(k in entry for k in ("provider", "worktree", "mcp_config", "settings")):
+        errors.append(
+            f"{where}: provider, worktree, mcp_config and settings apply only to start= flows"
+        )
     mcp_config = ""
     if start and "mcp_config" in entry:
         mcp_config = _mcp_config_value(entry["mcp_config"], f"{where}:", errors) or ""
+    settings: tuple[str, ...] = ()
+    if start and "settings" in entry:
+        settings = _settings_value(entry["settings"], f"{where}:", errors) or ()
     if not isinstance(provider, str) or provider not in PROVIDERS:
         errors.append(f"{where}: unknown provider {provider!r}")
         provider = "claude"
@@ -1090,6 +1170,7 @@ def _parse_rule(index: int, entry: object, errors: list[str]) -> FlowRule | None
         jql=jql,
         repo=repo,
         mcp_config=mcp_config,
+        settings=settings,
     )
 
 

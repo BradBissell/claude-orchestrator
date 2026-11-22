@@ -244,6 +244,7 @@ def test_a_worktree_agent_flow_passes_the_flow_env_to_the_launcher(tmp_path: Pat
         extra_env: dict[str, str] | None,
         mcp_config: str = "",
         flow: str = "",
+        settings: tuple[str, ...] = (),
     ) -> StartResult:
         seen.update(
             ticket=ticket,
@@ -475,3 +476,41 @@ def test_a_non_claude_flow_ignores_the_mcp_profile(tmp_path: Path) -> None:
     )
     assert outcome.ok
     assert "--mcp-config" not in calls[0]["command"]
+
+
+def test_an_agent_flow_launches_with_its_merged_settings(tmp_path: Path) -> None:
+    profile = tmp_path / "sandbox.json"
+    profile.write_text('{"sandbox": {"enabled": true}}')
+    profile.chmod(0o600)
+    calls: list[dict[str, Any]] = []
+    outcome = runners.launch(
+        RUN,
+        _agent_rule(settings=(str(profile),)),
+        repo=tmp_path,
+        repo_is_worktree=False,
+        payload=tmp_path / "p.json",
+        settings=FlowSettings(),
+        launchers=runners.Launchers(open_window=_fake_window(calls)),
+    )
+    assert outcome.ok, outcome.message
+    (call,) = calls
+    assert """--settings '{"sandbox":{"enabled":true}}'""" in call["command"]
+
+
+def test_a_missing_sandbox_fails_the_run_rather_than_launch_unsandboxed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))  # no ~/.claude/settings-profiles/sandbox.json
+    calls: list[dict[str, Any]] = []
+    outcome = runners.launch(
+        RUN,
+        _agent_rule(),
+        repo=tmp_path,
+        repo_is_worktree=False,
+        payload=tmp_path / "p.json",
+        settings=FlowSettings(sandbox=True),
+        launchers=runners.Launchers(open_window=_fake_window(calls)),
+    )
+    assert not outcome.ok and outcome.fatal
+    assert "sandbox.json does not exist" in outcome.message
+    assert calls == []

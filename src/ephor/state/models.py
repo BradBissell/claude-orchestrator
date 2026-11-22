@@ -57,6 +57,9 @@ class AgentState:
     flow_run: str = ""
     flow: str = ""
     mcp_config: str = ""
+    # The settings files it was launched with ($EPHOR_SETTINGS_PROFILES, a
+    # JSON list the hook stores as a string), in merge order.
+    settings_profiles: tuple[str, ...] = ()
     schema_version: int = SCHEMA_VERSION
 
     def to_json(self) -> str:
@@ -118,8 +121,29 @@ class AgentState:
             flow_run=str(data.get("flow_run") or ""),
             flow=str(data.get("flow") or ""),
             mcp_config=str(data.get("mcp_config") or ""),
+            settings_profiles=_settings_profiles(data.get("settings_profiles")),
             schema_version=version,
         )
+
+
+def _settings_profiles(raw: object) -> tuple[str, ...]:
+    """The hook's ``settings_profiles`` (a JSON list in a string), as paths.
+
+    Absent or empty is no profiles. Anything else malformed is kept as one
+    unusable "path", so ``ephor resume`` refuses (and shows it) rather than
+    resume a sandboxed session without its sandbox.
+    """
+    if raw is None or raw == "" or raw == []:
+        return ()
+    decoded = raw
+    if isinstance(raw, str):
+        try:
+            decoded = json.loads(raw)
+        except ValueError:
+            return (raw,)
+    if isinstance(decoded, list) and all(isinstance(p, str) and p for p in decoded):
+        return tuple(decoded)
+    return (str(raw),)
 
 
 def _asdict_compact(state: AgentState) -> dict[str, Any]:

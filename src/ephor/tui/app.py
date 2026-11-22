@@ -1648,6 +1648,7 @@ class EphorApp(App[int]):
             mcp_config=agent.mcp_config,
             run_id=agent.flow_run,
             flow=agent.flow,
+            settings=agent.settings_profiles,
         )
         self.call_from_thread(self._set_toast, result.message)
 

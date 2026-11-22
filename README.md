@@ -397,7 +397,21 @@ tmux new-window -d -n attention 'watch -c -n 1800 ephor attention'
    starts the agent with that MCP profile and nothing else
    (`--strict-mcp-config`, and `ENABLE_CLAUDEAI_MCP_SERVERS=false` to keep
    the claude.ai connectors out); a path that does not exist is refused
-   rather than quietly widened back to every server. See
+   rather than quietly widened back to every server.
+   `--settings PATH` (repeatable, claude only) merges Claude Code settings
+   files — objects deep-merged, lists concatenated, later scalars win — and
+   launches with the result as one `--settings '<json>'`; `--sandbox` puts
+   `~/.claude/settings-profiles/sandbox.json` (your sandbox profile, e.g.
+   `{"sandbox": {"enabled": true, "failIfUnavailable": true}}`) first.
+   Flows get the same through `[flows] settings` / `sandbox = true` (off by
+   default) or a flow's own `settings` — see [flows.md](docs/flows.md#flows).
+   Every profile must be yours and not group/world-writable, and a missing
+   one is refused, never dropped. On Ubuntu, Claude Code's sandbox can fail
+   when nested inside another user namespace (a container, a Snap/Flatpak
+   terminal, another sandboxed agent). `ephor resume` replays a session's
+   MCP and settings profiles only when `board.toml` names them (the sandbox
+   profile is always trusted) or you pass them again with
+   `--mcp-config` / `--settings`. See
    [Cost by ticket](#cost-by-ticket-opentelemetry) for the attribution every
    launch carries.
 4. **`ephor work`** — the ticket-shaped view: one row per piece of work,

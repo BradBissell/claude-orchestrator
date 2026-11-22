@@ -785,7 +785,7 @@ def test_mcp_config_must_be_absolute_and_only_on_start_flows() -> None:
     on_command = _rules(
         '[[flow]]\nname = "x"\non_pr = "merged"\ncommand = "true"\nmcp_config = "/a.json"\n'
     )
-    assert any("mcp_config apply only to start= flows" in e for e in on_command.flow_errors)
+    assert any("settings apply only to start= flows" in e for e in on_command.flow_errors)
     empty = _rules('[[flow]]\nname = "x"\non_enter = "QA"\nstart = "/x"\nmcp_config = ""\n')
     assert any("mcp_config must be a path" in e for e in empty.flow_errors)
 

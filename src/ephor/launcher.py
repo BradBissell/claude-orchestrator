@@ -24,12 +24,13 @@ everything else.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import shlex
 import subprocess
 import urllib.parse
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -447,11 +448,24 @@ def _otel_env(ticket: str, run_id: str = "", flow: str = "") -> dict[str, str]:
 # flags, and callers warn rather than pass them something they would reject.
 
 MCP_PROVIDERS = frozenset({"claude"})
+# Where a launch tells the hook which settings files it merged (a JSON list),
+# so the session's state file carries them for resume.
+SETTINGS_ENV = "EPHOR_SETTINGS_PROFILES"
 
 
 def supports_mcp_config(provider: str) -> bool:
     """True when ``provider`` takes ``--strict-mcp-config --mcp-config``."""
     return provider in MCP_PROVIDERS
+
+
+# Settings profiles (--settings): Claude Code only, like MCP profiles. See
+# ephor.profiles for how several files become the one value claude takes.
+SETTINGS_PROVIDERS = frozenset({"claude"})
+
+
+def supports_settings(provider: str) -> bool:
+    """True when ``provider`` takes ``--settings``."""
+    return provider in SETTINGS_PROVIDERS
 
 
 def agent_invocation(
@@ -462,6 +476,7 @@ def agent_invocation(
     run_id: str = "",
     flow: str = "",
     mcp_config: str = "",
+    settings: Sequence[str] = (),
 ) -> tuple[str, dict[str, str]]:
     """The command line and environment that launch ``provider`` on ``ticket``.
 
@@ -476,14 +491,25 @@ def agent_invocation(
     MCP profile and is ignored for every other provider — callers that let
     a user ask for it say so. The prompt goes *before* the MCP flags:
     ``--mcp-config`` takes any number of values and would swallow it.
+
+    ``settings`` (paths) are merged into one ``--settings '<json>'`` for
+    claude, also after the prompt, and ignored for every other provider.
+    Raises ValueError when one of them is missing, unsafe or not JSON — a
+    profile is never silently dropped.
     """
     agent = get_provider(provider)
     command = f"{agent.binary} {shlex.quote(prompt)}" if prompt else agent.binary
-    return _with_launch_env(agent.name, command, ticket, run_id, flow, mcp_config)
+    return _with_launch_env(agent.name, command, ticket, run_id, flow, mcp_config, settings)
 
 
 def _with_launch_env(
-    provider: str, command: str, ticket: str, run_id: str, flow: str, mcp_config: str
+    provider: str,
+    command: str,
+    ticket: str,
+    run_id: str,
+    flow: str,
+    mcp_config: str,
+    settings: Sequence[str] = (),
 ) -> tuple[str, dict[str, str]]:
     """``command`` with the MCP flags appended, and the environment of a launch.
 
@@ -501,6 +527,16 @@ def _with_launch_env(
     if flow:
         env["EPHOR_FLOW"] = flow
     env.update(_otel_env(ticket, run_id, flow))
+    if settings and supports_settings(provider):
+        from ephor import profiles
+
+        merged, problem = profiles.settings_json(settings)
+        if problem:
+            raise ValueError(problem)
+        # Before the MCP flags, which take any number of values.
+        command = f"{command} --settings {shlex.quote(merged)}"
+        paths = [str(Path(p).expanduser()) for p in settings]
+        env[SETTINGS_ENV] = json.dumps(paths, separators=(",", ":"))
     if mcp_config and supports_mcp_config(provider):
         path = str(Path(mcp_config).expanduser())
         command = f"{command} --strict-mcp-config --mcp-config {shlex.quote(path)}"
@@ -567,6 +603,7 @@ def start(
     extra_env: dict[str, str] | None = None,
     mcp_config: str = "",
     flow: str = "",
+    settings: Sequence[str] = (),
 ) -> StartResult:
     """Create the worktree, open the window, launch the agent, record the work.
 
@@ -579,7 +616,9 @@ def start(
     ``extra_env`` is added to the window's environment — the flows tick uses
     it to hand an agent its run id and payload file, and the run id (with
     ``flow``, the flow that made it) also goes into the agent's OTel
-    resource attributes. ``mcp_config`` is :func:`agent_invocation`'s.
+    resource attributes. ``mcp_config`` and ``settings`` are
+    :func:`agent_invocation`'s; a settings file that cannot be used fails the
+    start before any worktree is made.
     """
     ticket = normalize_ticket(ticket_raw)
     if ticket is None:
@@ -595,6 +634,13 @@ def start(
         agent = get_provider(provider)
     except (KeyError, ValueError):
         return StartResult(False, f"unknown provider {provider!r}")
+
+    if launch_agent and settings and supports_settings(agent.name):
+        from ephor import profiles
+
+        _, problem = profiles.settings_json(settings)
+        if problem:
+            return StartResult(False, problem)
 
     if dry_run:
         planned = worktree_path(root, ticket)
@@ -613,14 +659,18 @@ def start(
 
     flow_run = (extra_env or {}).get("EPHOR_FLOW_RUN", "")
     if launch_agent:
-        command, env = agent_invocation(
-            agent.name,
-            ticket=ticket,
-            prompt=prompt,
-            run_id=flow_run,
-            flow=flow,
-            mcp_config=mcp_config,
-        )
+        try:
+            command, env = agent_invocation(
+                agent.name,
+                ticket=ticket,
+                prompt=prompt,
+                run_id=flow_run,
+                flow=flow,
+                mcp_config=mcp_config,
+                settings=settings,
+            )
+        except ValueError as exc:  # a settings file changed under us
+            return StartResult(False, str(exc), worktree=str(target))
     else:
         # A login shell, so the operator lands in their normal environment
         # with EPHOR_TICKET (and the OTel attribution) already exported for
@@ -717,6 +767,7 @@ def resume(
     run_id: str = "",
     flow: str = "",
     trusted_profiles: Iterable[str] = (),
+    settings: Sequence[str] = (),
 ) -> StartResult:
     """Reopen a finished session in a new tmux window, in its original cwd.
 
@@ -755,25 +806,39 @@ def resume(
 
         if not valid_run_id(run_id):
             return StartResult(False, f"refusing to resume: {run_id!r} is not a flow run id")
-    if mcp_config and supports_mcp_config(agent.name):
-        from ephor import profiles
+    from ephor import profiles
 
-        problem = profiles.resume_problem(mcp_config, profiles.configured() | set(trusted_profiles))
+    allowed = profiles.configured() | set(trusted_profiles)
+    if mcp_config and supports_mcp_config(agent.name):
+        problem = profiles.resume_problem(mcp_config, allowed)
         if problem:
             return StartResult(
                 False,
                 f"refusing to resume: the session was launched on MCP profile {mcp_config}, "
                 f"but {problem}",
             )
+    if settings and supports_settings(agent.name):
+        for path in settings:
+            problem = profiles.resume_problem(path, allowed | {profiles.SANDBOX_PROFILE})
+            if problem:
+                return StartResult(
+                    False,
+                    f"refusing to resume: the session was launched with settings {path}, "
+                    f"but {problem}",
+                )
 
-    command, env = _with_launch_env(
-        agent.name,
-        f"{agent.binary} {agent.resume_flags[0]} {shlex.quote(session_id)}",
-        ticket,
-        run_id,
-        flow,
-        mcp_config,
-    )
+    try:
+        command, env = _with_launch_env(
+            agent.name,
+            f"{agent.binary} {agent.resume_flags[0]} {shlex.quote(session_id)}",
+            ticket,
+            run_id,
+            flow,
+            mcp_config,
+            settings,
+        )
+    except ValueError as exc:
+        return StartResult(False, f"refusing to resume: {exc}")
     window, pane, message = open_window(name or ticket or agent.name, target, command, env)
     if window is None:
         return StartResult(False, message, worktree=str(target))
