@@ -329,9 +329,21 @@ by an uncached `GET issue` re-check. Flows launch in detached tmux windows
 named `flow:<KEY>:<flow>`; `command =` flows run under a wrapper that writes
 `runs/<run_id>.exit`, which a later tick folds into `done` / `failed`, and
 tees the output to `runs/<run_id>.log`. Every step of a run is an event-log
-line (`flow_created`, `flow_approved`, `flow_dispatched`, `flow_blocked`,
-`flow_finished`, `flow_expired`, `flow_stuck`, `flow_cancelled`,
-`flow_rearmed`).
+line (`flow_created`, `flow_approved`, `flow_launching`, `flow_dispatched`,
+`flow_blocked`, `flow_finished`, `flow_expired`, `flow_stuck`,
+`flow_cancelled`, `flow_rearmed`), each carrying the run id — the same
+idempotency key the run file is — and the attempt number. `flow_launching`
+is the *intent* record: written after the attempt is counted on the run file
+and before the window opens, so the outcome line that follows it
+(`flow_dispatched`, `flow_blocked` or `flow_finished`) always has a matching
+"this was begun". A `ticket_transitioned` line carries the Jira status
+categories on both sides, the lanes (and their positions in the column order)
+board.toml drew them in at the time, and `previous_at`, the previous
+snapshot's time — the earliest the move can have happened. When an `on_pr`
+rule is running the PR observation, the tick also logs `pr_state_changed`
+for each PR it saw go from open to merged or closed (`source: flows`), so a
+merge is on the tape even when the dashboard was closed. Together with the
+dashboard's session lines this is what `ephor audit --weekly` reads.
 
 `on_pr` and `on_session` cannot be read off the board search, so
 `flows/triggers.py` keeps an observation of each in the snapshot and diffs

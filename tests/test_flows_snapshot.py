@@ -414,6 +414,54 @@ def test_log_transitions_writes_one_event_per_move() -> None:
     assert events[0].extra["status_id"] == "3"
 
 
+def test_logged_transitions_carry_categories_and_the_lanes_of_the_time() -> None:
+    board_cfg = board.parse(
+        {
+            "board": {
+                "projects": ["DR"],
+                "columns": [
+                    "To Do",
+                    "In Progress",
+                    {"name": "Review", "statuses": ["Peer Review", "QA"]},
+                    "Done",
+                ],
+            }
+        }
+    ).board
+    first, _ = snap.advance(
+        None, [_issue("DR-1", "QA", "11", status_category="indeterminate")], now=T0
+    )
+    _, moves = snap.advance(
+        first,
+        [
+            _issue("DR-1", "In Progress", "3", status_category="indeterminate"),
+            _issue("DR-2", "Closed", "40", status_category="done"),
+        ],
+        now=T0 + timedelta(minutes=1),
+    )
+    snap.log_transitions(moves, board=board_cfg, previous_at=first.taken_at)
+    back, new = [e for e in eventlog.read() if e.kind is eventlog.EventKind.TICKET_TRANSITIONED]
+    assert back.extra is not None and new.extra is not None
+    # QA → In Progress is backward: Review (2) to In Progress (1).
+    assert (back.extra["from_lane"], back.extra["to_lane"]) == ("Review", "In Progress")
+    assert (back.extra["from_lane_index"], back.extra["to_lane_index"]) == (2, 1)
+    assert back.extra["to_category"] == "indeterminate"
+    assert back.extra["previous_at"] == first.taken_at
+    assert back.extra["appeared"] is False
+    # A status no column names, in the done category, lands in the last lane.
+    assert new.extra["appeared"] is True
+    assert new.extra["from_lane"] == "" and new.extra["from_lane_index"] == -1
+    assert (new.extra["to_lane"], new.extra["to_category"]) == ("Done", "done")
+
+
+def test_logged_transitions_without_a_board_keep_the_old_shape() -> None:
+    first, _ = snap.advance(None, [_issue("DR-1", "To Do", "1")], now=T0)
+    _, moves = snap.advance(first, [_issue("DR-1", "In Progress", "3")], now=T0)
+    snap.log_transitions(moves)
+    (event,) = [e for e in eventlog.read() if e.kind is eventlog.EventKind.TICKET_TRANSITIONED]
+    assert event.extra is not None and "to_lane" not in event.extra
+
+
 def test_there_is_no_rule_less_refresh() -> None:
     """Saving a snapshot consumes its moves; only the tick (rules included) may do it."""
     assert not hasattr(snap, "refresh")

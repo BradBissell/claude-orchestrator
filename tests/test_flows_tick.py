@@ -1677,6 +1677,26 @@ def test_on_pr_merged_fires_on_the_merge_and_opened_does_not_refire(
     assert len(world.pr_calls) == calls
 
 
+def test_the_tick_journals_merges_and_lane_moves(world: World, repo: Path) -> None:
+    config = _config(SHIPPED, repos={"DR": str(repo)})
+    _pr_baseline(world, config)
+    world.prs["DR-1"] = [_pr(12)]
+    world.tick(config, T0 + timedelta(minutes=5))
+    world.jira.put("DR-1", "Done", "20")
+    world.prs["DR-1"] = [_pr(12, "MERGED")]
+    world.tick(config, T0 + timedelta(minutes=10))
+    (merged,) = _events(eventlog.EventKind.PR_STATE_CHANGED)
+    assert (merged.ticket, merged.detail) == ("DR-1", "#12: OPEN → MERGED")
+    (move,) = _events(eventlog.EventKind.TICKET_TRANSITIONED)
+    assert move.extra is not None
+    assert (move.extra["from_lane"], move.extra["to_lane"]) == ("In Progress", "Done")
+    assert move.extra["previous_at"] == runs.iso(T0 + timedelta(minutes=5))
+    # A dry tick journals nothing.
+    world.prs["DR-1"] = [_pr(12, "MERGED"), _pr(13)]
+    world.tick(config, T0 + timedelta(minutes=20), dry_run=True)
+    assert len(_events(eventlog.EventKind.PR_STATE_CHANGED)) == 1
+
+
 def test_a_done_ticket_with_no_open_pr_is_not_looked_up(world: World, repo: Path) -> None:
     config = _config(SHIPPED, repos={"DR": str(repo)})
     world.jira.put("DR-1", "Done", "20")
@@ -2690,8 +2710,33 @@ def test_a_runs_life_is_in_the_event_log(world: World, repo: Path) -> None:
     assert kinds == [
         eventlog.EventKind.FLOW_CREATED,
         eventlog.EventKind.FLOW_APPROVED,
+        # The intent, before the window; then its outcome.
+        eventlog.EventKind.FLOW_LAUNCHING,
         eventlog.EventKind.FLOW_DISPATCHED,
     ]
+    launching, dispatched = _events(eventlog.EventKind.FLOW_LAUNCHING) + _events(
+        eventlog.EventKind.FLOW_DISPATCHED
+    )
+    # One attempt, named the same way on both lines: run id + attempt is the key.
+    assert launching.extra["run_id"] == dispatched.extra["run_id"] == "DR-1.review.10-1"
+    assert launching.extra["attempt"] == dispatched.extra["attempt"] == 1
+    assert launching.extra["run_kind"] == "start"
+
+
+def test_a_failed_launch_leaves_its_intent_and_its_outcome(world: World, repo: Path) -> None:
+    config = _config(REVIEW, repos={"DR": str(repo)})
+    _approved_review(world, config)
+    world.launch.fail = "tmux: no server"
+    world.tick(config, T0 + timedelta(minutes=2))
+    kinds = [e.kind for e in eventlog.read() if e.kind.startswith("flow_") and e.ticket == "DR-1"]
+    assert kinds[-2:] == [eventlog.EventKind.FLOW_LAUNCHING, eventlog.EventKind.FLOW_BLOCKED]
+
+
+def test_a_dry_tick_writes_no_intent(world: World, repo: Path) -> None:
+    config = _config(REVIEW, repos={"DR": str(repo)})
+    _approved_review(world, config)
+    world.tick(config, T0 + timedelta(minutes=2), dry_run=True)
+    assert _events(eventlog.EventKind.FLOW_LAUNCHING) == []
 
 
 def test_an_expiry_is_logged_as_expired(world: World) -> None:

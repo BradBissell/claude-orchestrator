@@ -629,7 +629,13 @@ def _tick_locked(
             dry_run=dry_run,
         )
     if not dry_run:
-        board_snapshot.log_transitions(transitions)
+        board_snapshot.log_transitions(
+            transitions,
+            board=config.board,
+            previous_at=previous.taken_at if previous is not None else "",
+        )
+        if previous is not None:
+            triggers.log_pr_outcomes(previous.prs, previous.pr_repos, snap.prs, snap.pr_repos)
         runs.prune(now)
         # Written last: everything above is safe to repeat if this tick dies.
         if not board_snapshot.save(snap):
@@ -1643,6 +1649,12 @@ def _launch(
     if payload is None:
         _block(ledger, claimed, "could not write the payload file")
         return
+    # The intent record: on the tape before the window exists, so a tick that
+    # dies between here and the outcome line below leaves both halves of the
+    # story — the attempt (run file) and that it was begun (event log).
+    ledger.event(
+        eventlog.EventKind.FLOW_LAUNCHING, claimed, f"launching attempt {claimed.attempts}"
+    )
     outcome = runners.launch(
         claimed,
         rule,

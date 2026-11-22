@@ -66,9 +66,15 @@ class EventKind(StrEnum):
     # opened) → finished (done / failed), or blocked on the way, or ended as
     # expired (it no longer applies), stuck (the tick gave up) or cancelled
     # (denied). Rearmed is `ephor flows retry` putting it back to awaiting.
+    # Launching is the *intent* record: written after the attempt is counted
+    # on the run file and before the window is opened, so a tick that dies
+    # mid-launch leaves "an attempt began" on the tape as well as on disk.
+    # Its outcome is the dispatched / blocked / finished line that follows
+    # (extra: run_id, attempt — together the attempt's idempotency key).
     TICKET_TRANSITIONED = "ticket_transitioned"
     FLOW_CREATED = "flow_created"
     FLOW_APPROVED = "flow_approved"
+    FLOW_LAUNCHING = "flow_launching"
     FLOW_DISPATCHED = "flow_dispatched"
     FLOW_BLOCKED = "flow_blocked"
     FLOW_FINISHED = "flow_finished"

@@ -656,8 +656,9 @@ session doesn't exist, stays `blocked` and is retried with a backoff (1, 2,
   PR that was already open the first time ephor looked is a baseline.
 - **Stop everything now:** `ephor flows pause`.
 - **What happened to a ticket:** `ephor log DR-8222` shows its
-  `ticket_transitioned` events and every step of its runs: `flow_created`,
-  `flow_approved`, `flow_dispatched` (a window opened), `flow_blocked`,
+  `ticket_transitioned` events (with the lanes it moved between) and every
+  step of its runs: `flow_created`, `flow_approved`, `flow_launching` (an
+  attempt began), `flow_dispatched` (a window opened), `flow_blocked`,
   `flow_finished` (done or failed), `flow_expired`, `flow_stuck`,
   `flow_cancelled` (denied) and `flow_rearmed` (`ephor flows retry`).
 

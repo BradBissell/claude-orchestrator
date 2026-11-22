@@ -376,6 +376,12 @@ class Transition:
     # board rather than moved on it. Structural, not inferred from an empty
     # from_status — a status Jira once returned blank must not read as "new".
     appeared: bool = False
+    # Jira's status *category* keys (new / indeterminate / done) on either
+    # side, "" when the search did not return one. Logged with the move so
+    # flow metrics (lead time, throughput) can tell "started" and "finished"
+    # apart without re-reading a board.toml that may have changed since.
+    from_category: str = ""
+    to_category: str = ""
 
     @property
     def detail(self) -> str:
@@ -641,6 +647,7 @@ def advance(
                         to_status_id=fresh.status_id,
                         seq=seq,
                         appeared=True,
+                        to_category=fresh.status_category,
                     )
                 )
             continue
@@ -662,6 +669,8 @@ def advance(
                     from_status_id=old.status_id,
                     to_status_id=fresh.status_id,
                     seq=seq,
+                    from_category=old.status_category,
+                    to_category=fresh.status_category,
                 )
             )
         else:
@@ -704,9 +713,36 @@ def advance(
     return snapshot, transitions
 
 
-def log_transitions(transitions: Iterable[Transition]) -> None:
-    """One ``TICKET_TRANSITIONED`` event per move, for ``ephor log <KEY>``."""
+def log_transitions(
+    transitions: Iterable[Transition],
+    *,
+    board: BoardSettings | None = None,
+    previous_at: str = "",
+) -> None:
+    """One ``TICKET_TRANSITIONED`` event per move, for ``ephor log <KEY>`` and the metrics.
+
+    The event's own ``at`` is when this tick saw the move; ``previous_at`` (the
+    previous snapshot's ``taken_at``) is the earliest it can have happened, so
+    a reader can bound the error a long gap between ticks puts on a cycle
+    time. The lanes are the ones ``board`` drew the two statuses in *at the
+    time*: a later edit to board.toml must not rewrite last month's lane
+    history, so they are written down rather than recomputed by the reader.
+    """
     for move in transitions:
+        lanes: dict[str, Any] = {}
+        if board is not None:
+            lanes = {
+                "from_lane": board.column_for(move.from_status, move.from_category)
+                if not move.appeared
+                else "",
+                "to_lane": board.column_for(move.to_status, move.to_category),
+                # Lane order, so "backward" (rework) is answerable from the log
+                # alone; -1 for Other, which has no place in the order.
+                "from_lane_index": _lane_index(board, move.from_status, move.from_category)
+                if not move.appeared
+                else -1,
+                "to_lane_index": _lane_index(board, move.to_status, move.to_category),
+            }
         eventlog.append(
             eventlog.EventKind.TICKET_TRANSITIONED,
             ticket=move.key,
@@ -715,7 +751,18 @@ def log_transitions(transitions: Iterable[Transition]) -> None:
             to_status=move.to_status,
             status_id=move.to_status_id,
             seq=move.seq,
+            appeared=move.appeared,
+            from_category=move.from_category,
+            to_category=move.to_category,
+            previous_at=previous_at,
+            **lanes,
         )
+
+
+def _lane_index(board: BoardSettings, status: str, category: str) -> int:
+    lane = board.column_for(status, category)
+    names = [c.name for c in board.columns]
+    return names.index(lane) if lane in names else -1
 
 
 # --- the outcome of a tick, as the status lanes read it -----------------------

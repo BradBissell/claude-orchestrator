@@ -472,3 +472,43 @@ def test_session_still_idle(settled: bool, expected: bool) -> None:
     sessions = {"a": SessionSeen("DR-1", "IDLE", 1, settled=settled)}
     assert triggers.session_still_idle("a", sessions) is expected
     assert not triggers.session_still_idle("b", sessions)
+
+
+# --- PR outcomes, for the journal -------------------------------------------------------
+
+
+def test_pr_outcomes_are_open_to_merged_or_closed_in_the_same_repo_only() -> None:
+    opened = PrState(number=1, state="OPEN", url="u1")
+    merged = PrState(number=1, state="MERGED", url="u1")
+    other_open = PrState(number=2, state="OPEN")
+    other_closed = PrState(number=2, state="CLOSED")
+    first_seen_merged = PrState(number=3, state="MERGED")
+    before = {"DR-1": (opened, other_open), "DR-2": (PrState(number=9, state="OPEN"),)}
+    after = {
+        "DR-1": (merged, other_closed, first_seen_merged),
+        "DR-2": (PrState(number=9, state="MERGED"),),
+    }
+    ended = triggers.pr_outcomes(
+        before, {"DR-1": "/r", "DR-2": "/a"}, after, {"DR-1": "/r", "DR-2": "/b"}
+    )
+    # DR-2's answer came from another repo: a baseline, not a merge.
+    assert [(k, p.number, p.state) for k, _, p in ended] == [
+        ("DR-1", 1, "MERGED"),
+        ("DR-1", 2, "CLOSED"),
+    ]
+
+
+def test_log_pr_outcomes_writes_pr_state_changed_lines() -> None:
+    from ephor import eventlog
+
+    triggers.log_pr_outcomes(
+        {"DR-1": (PrState(number=7, state="OPEN"),)},
+        {"DR-1": "/r"},
+        {"DR-1": (PrState(number=7, state="CLOSED", url="https://x/7"),)},
+        {"DR-1": "/r"},
+    )
+    (event,) = eventlog.read()
+    assert event.kind is eventlog.EventKind.PR_STATE_CHANGED
+    assert event.ticket == "DR-1"
+    assert event.detail == "#7: OPEN → CLOSED"
+    assert event.extra == {"number": 7, "url": "https://x/7", "source": "flows"}

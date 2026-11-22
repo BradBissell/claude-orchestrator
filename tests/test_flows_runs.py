@@ -149,6 +149,8 @@ def test_deny_logs_a_cancellation() -> None:
         "generation": "10-1",
         "reason": "denied",
         "state": "denied",
+        "run_kind": "",
+        "attempt": 0,
     }
 
 

@@ -707,7 +707,13 @@ def _refusal(run_id: str, verb: str) -> str:
 
 
 def log_event(kind: eventlog.EventKind, run: Run, reason: str = "") -> None:
-    """One FLOW_* event for ``run`` (extra: run_id, flow, generation, reason)."""
+    """One FLOW_* event for ``run`` (extra: run_id, flow, generation, reason, state, run_kind, attempt).
+
+    ``run_id`` is the idempotency key the run file already is: a reader
+    folding the tape back into runs keys on it, and on ``attempt`` for the
+    launch records, so a line written twice (a tick retried after a crash)
+    is one fact, not two.
+    """
     eventlog.append(
         kind,
         ticket=run.ticket,
@@ -717,6 +723,8 @@ def log_event(kind: eventlog.EventKind, run: Run, reason: str = "") -> None:
         generation=run.generation,
         reason=reason or run.reason,
         state=str(run.state),
+        run_kind=run.kind,
+        attempt=run.attempts,
     )
 
 

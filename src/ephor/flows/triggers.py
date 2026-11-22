@@ -76,6 +76,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from ephor import eventlog
 from ephor.board import Assignee, FlowRule, Trigger
 from ephor.constants import AgentStatus
 from ephor.flows import runs, ticket_sort_key
@@ -277,6 +278,58 @@ def pr_events(
             )
         )
     return events
+
+
+def pr_outcomes(
+    before: Mapping[str, tuple[PrState, ...]],
+    before_repos: Mapping[str, str],
+    after: Mapping[str, tuple[PrState, ...]],
+    after_repos: Mapping[str, str],
+) -> list[tuple[str, PrState, PrState]]:
+    """PRs that went from open to merged or closed between two observations.
+
+    As ``(ticket, prior, now)``. Only a PR seen before, in the same repo, and
+    seen *open* then counts: a PR first seen already merged, or one read
+    from a different checkout, ended while nobody was looking and is a
+    baseline here exactly as it is for ``on_pr``.
+    """
+    ended: list[tuple[str, PrState, PrState]] = []
+    for key, now_prs in after.items():
+        prior_prs = before.get(key)
+        if prior_prs is None or before_repos.get(key) != after_repos.get(key):
+            continue
+        old = {pr.number: pr for pr in prior_prs}
+        for pr in now_prs:
+            prior = old.get(pr.number)
+            if prior is None or not prior.is_open or pr.is_open:
+                continue
+            if pr.state.upper() in ("MERGED", "CLOSED"):
+                ended.append((key, prior, pr))
+    return ended
+
+
+def log_pr_outcomes(
+    before: Mapping[str, tuple[PrState, ...]],
+    before_repos: Mapping[str, str],
+    after: Mapping[str, tuple[PrState, ...]],
+    after_repos: Mapping[str, str],
+) -> None:
+    """One ``PR_STATE_CHANGED`` per PR the tick saw merge or close.
+
+    The dashboard logs the same transition for a PR its sessions are on, but
+    only while it is open; this is the record that survives the dashboard
+    being closed when the merge happened. Readers dedupe on (ticket, PR
+    number, state), so the two writers agreeing costs nothing.
+    """
+    for key, prior, pr in pr_outcomes(before, before_repos, after, after_repos):
+        eventlog.append(
+            eventlog.EventKind.PR_STATE_CHANGED,
+            ticket=key,
+            detail=f"#{pr.number}: {prior.state.upper()} → {pr.state.upper()}",
+            number=pr.number,
+            url=pr.url,
+            source="flows",
+        )
 
 
 def pr_still_open(run_ticket: str, number: int, prs: Mapping[str, tuple[PrState, ...]]) -> bool:
