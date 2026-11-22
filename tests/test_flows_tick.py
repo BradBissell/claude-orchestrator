@@ -166,6 +166,7 @@ class FakeLaunch:
         detached: bool,
         target_session: str,
         extra_env: dict[str, str] | None,
+        mcp_config: str = "",
     ) -> StartResult:
         self.starts.append(
             {
@@ -179,6 +180,7 @@ class FakeLaunch:
                 "detached": detached,
                 "target_session": target_session,
                 "extra_env": extra_env,
+                "mcp_config": mcp_config,
             }
         )
         if self.fail:

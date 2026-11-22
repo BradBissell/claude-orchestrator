@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -398,7 +399,9 @@ def test_no_agent_opens_a_shell_and_still_declares_the_ticket(
 
     assert result.ok is True
     assert seen["command"] == "/bin/zsh"
-    assert seen["env"] == {"EPHOR_TICKET": "DR-1"}
+    # The shell is where the operator starts an agent by hand: it carries the
+    # ticket's OTel attribution as well as the ticket itself.
+    assert seen["env"] == {"EPHOR_TICKET": "DR-1", "OTEL_RESOURCE_ATTRIBUTES": "ephor.ticket=DR-1"}
 
 
 def test_window_name_can_be_overridden(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -527,9 +530,109 @@ def test_start_passes_detached_and_target_through(
 def test_agent_invocation_quotes_the_prompt_and_declares_the_ticket() -> None:
     command, env = launcher.agent_invocation("claude", ticket="DR-1", prompt="it's $HOME")
     assert command == "claude 'it'\"'\"'s $HOME'"
-    assert env == {"EPHOR_PROVIDER": "claude", "EPHOR_TICKET": "DR-1"}
+    assert env == {
+        "EPHOR_PROVIDER": "claude",
+        "EPHOR_TICKET": "DR-1",
+        "OTEL_RESOURCE_ATTRIBUTES": "ephor.ticket=DR-1",
+    }
     command, env = launcher.agent_invocation("claude", ticket="")
     assert command == "claude"
     assert env == {"EPHOR_PROVIDER": "claude"}
     with pytest.raises(KeyError):
         launcher.agent_invocation("notanagent", ticket="DR-1")
+
+
+# --- OTel attribution and MCP profiles ------------------------------------------------
+
+
+def test_otel_attributes_append_to_an_existing_value_and_drop_stale_ephor_keys() -> None:
+    value = launcher.otel_resource_attributes(
+        ticket="DR-1",
+        run_id="DR-1.review.10-1",
+        flow="review",
+        existing="service.name=api, ephor.ticket=DR-9,ephor.flow=old,team=core",
+    )
+    assert value == (
+        "service.name=api,team=core,"
+        "ephor.ticket=DR-1,ephor.run_id=DR-1.review.10-1,ephor.flow=review"
+    )
+
+
+def test_otel_attributes_read_the_environment_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment=dev")
+    assert (
+        launcher.otel_resource_attributes(ticket="DR-2")
+        == "deployment.environment=dev,ephor.ticket=DR-2"
+    )
+    monkeypatch.delenv("OTEL_RESOURCE_ATTRIBUTES")
+    assert launcher.otel_resource_attributes(ticket="DR-2") == "ephor.ticket=DR-2"
+    # Nothing of ours to add: the inherited value is left exactly as it was.
+    assert launcher.otel_resource_attributes(ticket="", existing="a=b") == "a=b"
+
+
+def test_otel_values_are_percent_encoded_per_the_spec() -> None:
+    # Space, quote, comma, semicolon, backslash, '%' and '=' all encode; so
+    # does anything outside printable ASCII.
+    assert launcher.otel_escape('a b,c=d;e%"\\é') == "a%20b%2Cc%3Dd%3Be%25%22%5C%C3%A9"
+    assert launcher.otel_escape("DR-1.review.10-1") == "DR-1.review.10-1"
+
+
+def test_agent_invocation_names_the_flow_run_for_otel() -> None:
+    _, env = launcher.agent_invocation(
+        "codex", ticket="DR-1", run_id="DR-1.review.10-1", flow="review"
+    )
+    assert env["OTEL_RESOURCE_ATTRIBUTES"] == (
+        "ephor.ticket=DR-1,ephor.run_id=DR-1.review.10-1,ephor.flow=review"
+    )
+    # Telemetry itself is never switched on by ephor.
+    assert "CLAUDE_CODE_ENABLE_TELEMETRY" not in env
+
+
+def test_flow_of_run_reads_the_flow_out_of_a_run_id() -> None:
+    assert launcher.flow_of_run("DR-1.self-review.pr12") == "self-review"
+    assert launcher.flow_of_run("") == ""
+    assert launcher.flow_of_run("DR-1") == ""
+
+
+def test_mcp_config_is_appended_after_the_prompt_for_claude_only() -> None:
+    command, env = launcher.agent_invocation(
+        "claude", ticket="DR-1", prompt="/review-pr DR-1", mcp_config="~/profiles/auto.json"
+    )
+    home = str(Path("~").expanduser())
+    # After the prompt: --mcp-config takes any number of values.
+    assert command == (
+        f"claude '/review-pr DR-1' --strict-mcp-config --mcp-config {home}/profiles/auto.json"
+    )
+    assert env["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
+    command, env = launcher.agent_invocation("codex", ticket="DR-1", mcp_config="/x.json")
+    assert command == "codex"
+    assert "ENABLE_CLAUDEAI_MCP_SERVERS" not in env
+
+
+def test_start_passes_the_flow_run_and_mcp_profile_to_the_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    seen: dict[str, Any] = {}
+
+    def fake_window(
+        name: str, cwd: Path, command: str, env: dict[str, str], **_: object
+    ) -> tuple[str, str, str]:
+        seen.update(command=command, env=env)
+        return "@1", "%1", "opened"
+
+    monkeypatch.setattr(launcher, "open_window", fake_window)
+    result = launcher.start(
+        "DR-1",
+        base="main",
+        cwd=repo,
+        prompt="/implement DR-1",
+        extra_env={"EPHOR_FLOW_RUN": "DR-1.impl.3-1"},
+        mcp_config="/etc/auto.json",
+    )
+    assert result.ok is True
+    assert seen["command"].endswith("--strict-mcp-config --mcp-config /etc/auto.json")
+    assert seen["env"]["OTEL_RESOURCE_ATTRIBUTES"] == (
+        "ephor.ticket=DR-1,ephor.run_id=DR-1.impl.3-1,ephor.flow=impl"
+    )

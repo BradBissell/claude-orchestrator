@@ -201,6 +201,7 @@ which repo to ask `gh` about.
 | `queue_ttl` | `"3d"` | How long an approved agent run may wait in the queue for a slot before it expires (`queued past queue_ttl`). Used instead of `confirm_ttl` while the run is queued. |
 | `pr_interval` | `"5m"` | Minimum spacing between rounds of `gh` lookups for `on_pr` rules. |
 | `settle` | `"10m"` | How long a session must be continuously idle for `on_session = "idle"`. |
+| `mcp_config` | `""` | A Claude Code MCP profile (an `--mcp-config` JSON file, absolute or `~`) for every `start =` flow that doesn't set its own. The agent is launched with `--strict-mcp-config --mcp-config <path>` and `ENABLE_CLAUDEAI_MCP_SERVERS=false`, so the profile is its *only* source of MCP servers. Claude only: other providers ignore it, and `ephor flows check` warns. |
 
 Durations are `"90s"`, `"30m"`, `"1h30m"`, `"2d"`, or a number of seconds.
 
@@ -221,6 +222,7 @@ Each flow is its own `[[flow]]` table.
 | `from` | no | `on_enter` only. A status name or a list of them: fire only when the ticket came *from* one of these. A ticket that appears on the board already in the status came from nowhere, and never matches. |
 | `jql` | no | An extra Jira condition the ticket must also meet, e.g. `"labels = needs-review"`. On a tick with candidate events for the rule, ephor runs **one** search, `key in (<candidates>) AND (<jql>)`, and drops the candidates it doesn't return. No `ORDER BY`. |
 | `repo` | no | Run this flow in this checkout (absolute, or starting with `~`) instead of the ticket's worktree or `[repos]` entry. A `repo` that doesn't exist is `no repo`, never a fall back to another checkout. For `on_pr`, it is also where PRs are looked up for tickets that have no repo of their own. |
+| `mcp_config` | no | `start =` only: this flow's MCP profile, overriding `[flows] mcp_config` (see above). It is part of what the flow runs, so editing it expires the flow's pending runs, like editing its template. A profile that doesn't exist fails the run at launch — it is never widened back to the agent's full set of servers — and `ephor flows check` reports it as an error. |
 
 **Templates.** `start` and `command` may use these placeholders and nothing
 else. Write `{{` and `}}` for literal braces. A value the event doesn't
@@ -319,6 +321,7 @@ in. Its environment includes:
 | `EPHOR_FLOW_RUN` | The run id, e.g. `DR-8222.review.10-3` |
 | `EPHOR_FLOW_PAYLOAD` | Path to a 0600 JSON file describing the event (below) |
 | `EPHOR_TICKET` | The ticket key. Agent sessions pick this up, so the dashboard binds them to the ticket. |
+| `OTEL_RESOURCE_ATTRIBUTES` | `start =` only: the inherited value plus `ephor.ticket`, `ephor.run_id` and `ephor.flow`, so an agent with OpenTelemetry enabled reports its usage by ticket and run (see the README's *Cost by ticket*). ephor never enables telemetry itself. |
 | `EPHOR_FLOW_TITLE`, `EPHOR_FLOW_STATUS` | `command =` only: the ticket title and status, safe to use inside quotes |
 
 The payload:

@@ -28,6 +28,7 @@ import os
 import re
 import shlex
 import subprocess
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -360,19 +361,121 @@ def open_window(
     return window, pane.strip(), f"opened tmux window {where.strip() or window}"
 
 
-def agent_invocation(provider: str, *, ticket: str, prompt: str = "") -> tuple[str, dict[str, str]]:
+# --- OpenTelemetry attribution ------------------------------------------------
+#
+# Claude Code (and anything else built on an OTel SDK) reads extra resource
+# attributes from OTEL_RESOURCE_ATTRIBUTES and stamps them on every metric and
+# event it exports. ephor never turns telemetry on — that is the user's
+# CLAUDE_CODE_ENABLE_TELEMETRY plus their exporter settings — but when it is
+# on, an agent ephor launched carries the ticket (and the flow run) it was
+# launched for, which is what turns the collector's token counts into cost
+# per ticket without any join on ephor's side.
+
+OTEL_ATTRS_ENV = "OTEL_RESOURCE_ATTRIBUTES"
+# Our keys live under one prefix, so an inherited value can be cleaned of a
+# parent launch's attributes (an `ephor start` run from inside an agent that
+# ephor itself started) without touching anybody else's.
+_OTEL_PREFIX = "ephor."
+# W3C baggage-octet: printable ASCII except space, '"', ',', ';' and '\'.
+# '%' and '=' are encoded too, so a value always decodes back unambiguously.
+_OTEL_SAFE = "".join(
+    chr(c) for c in range(0x21, 0x7F) if chr(c) not in {'"', ",", ";", "\\", "%", "="}
+)
+
+
+def otel_escape(value: str) -> str:
+    """``value`` percent-encoded the way the OTel spec asks of a resource attribute value."""
+    return urllib.parse.quote(value, safe=_OTEL_SAFE)
+
+
+def otel_resource_attributes(
+    *, ticket: str, run_id: str = "", flow: str = "", existing: str | None = None
+) -> str:
+    """``OTEL_RESOURCE_ATTRIBUTES`` for an agent ephor launches: what it had, plus ours.
+
+    ``existing`` defaults to ephor's own environment — the closest thing
+    to what the new window would otherwise inherit. Its entries are kept in
+    order, except ``ephor.*`` ones, which describe some *other* launch (an
+    ``ephor start`` run from inside an ephor-launched agent inherits that
+    agent's) and would make two ``ephor.ticket`` keys. "" when there is
+    nothing to say.
+    """
+    raw = os.environ.get(OTEL_ATTRS_ENV, "") if existing is None else existing
+    kept = [
+        entry.strip()
+        for entry in raw.split(",")
+        if entry.strip() and not entry.split("=", 1)[0].strip().startswith(_OTEL_PREFIX)
+    ]
+    ours = [
+        f"{_OTEL_PREFIX}{key}={otel_escape(value)}"
+        for key, value in (("ticket", ticket), ("run_id", run_id), ("flow", flow))
+        if value
+    ]
+    if not ours:
+        return raw
+    return ",".join([*kept, *ours])
+
+
+def flow_of_run(run_id: str) -> str:
+    """The flow name inside a run id (``<KEY>.<flow>.<generation>``), or ""."""
+    parts = (run_id or "").split(".")
+    return parts[1] if len(parts) >= 3 else ""
+
+
+def _otel_env(ticket: str, run_id: str = "", flow: str = "") -> dict[str, str]:
+    value = otel_resource_attributes(ticket=ticket, run_id=run_id, flow=flow)
+    return {OTEL_ATTRS_ENV: value} if value and (ticket or run_id or flow) else {}
+
+
+# --- MCP profiles -------------------------------------------------------------
+#
+# An autonomous agent does not need every MCP server the interactive one has.
+# A profile is a Claude Code --mcp-config file; --strict-mcp-config makes it
+# the *only* source of servers, and ENABLE_CLAUDEAI_MCP_SERVERS=false keeps
+# the claude.ai connectors out too. Claude only: other agents have no such
+# flags, and callers warn rather than pass them something they would reject.
+
+MCP_PROVIDERS = frozenset({"claude"})
+
+
+def supports_mcp_config(provider: str) -> bool:
+    """True when ``provider`` takes ``--strict-mcp-config --mcp-config``."""
+    return provider in MCP_PROVIDERS
+
+
+def agent_invocation(
+    provider: str,
+    *,
+    ticket: str,
+    prompt: str = "",
+    run_id: str = "",
+    flow: str = "",
+    mcp_config: str = "",
+) -> tuple[str, dict[str, str]]:
     """The command line and environment that launch ``provider`` on ``ticket``.
 
     Shared by :func:`start` and by callers that open an agent window without
     a worktree (a flow running in a repo root), so there is one place that
     decides how a prompt is quoted and which variables the hook will read.
     Raises KeyError for an unknown provider, like :func:`get_provider`.
+
+    The environment also carries ``OTEL_RESOURCE_ATTRIBUTES`` with the
+    ticket (and the flow run, for a flow), appended to whatever ephor's own
+    environment had. ``mcp_config`` (a path) narrows a claude agent to that
+    MCP profile and is ignored for every other provider — callers that let
+    a user ask for it say so. The prompt goes *before* the MCP flags:
+    ``--mcp-config`` takes any number of values and would swallow it.
     """
     agent = get_provider(provider)
     command = f"{agent.binary} {shlex.quote(prompt)}" if prompt else agent.binary
     env = {"EPHOR_PROVIDER": agent.name}
     if ticket:
         env["EPHOR_TICKET"] = ticket
+    env.update(_otel_env(ticket, run_id, flow))
+    if mcp_config and supports_mcp_config(agent.name):
+        path = str(Path(mcp_config).expanduser())
+        command = f"{command} --strict-mcp-config --mcp-config {shlex.quote(path)}"
+        env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
     return command, env
 
 
@@ -390,6 +493,7 @@ def start(
     detached: bool = False,
     target_session: str = "",
     extra_env: dict[str, str] | None = None,
+    mcp_config: str = "",
 ) -> StartResult:
     """Create the worktree, open the window, launch the agent, record the work.
 
@@ -400,7 +504,9 @@ def start(
     ``detached`` and ``target_session`` pass through to :func:`open_window`;
     both default to the interactive behaviour ``ephor start`` has always had.
     ``extra_env`` is added to the window's environment — the flows tick uses
-    it to hand an agent its run id and payload file.
+    it to hand an agent its run id and payload file, and the run id (with
+    the flow it names) also goes into the agent's OTel resource attributes.
+    ``mcp_config`` is :func:`agent_invocation`'s.
     """
     ticket = normalize_ticket(ticket_raw)
     if ticket is None:
@@ -432,13 +538,22 @@ def start(
         return StartResult(False, message)
     link_env_files(root, target)
 
+    flow_run = (extra_env or {}).get("EPHOR_FLOW_RUN", "")
     if launch_agent:
-        command, env = agent_invocation(agent.name, ticket=ticket, prompt=prompt)
+        command, env = agent_invocation(
+            agent.name,
+            ticket=ticket,
+            prompt=prompt,
+            run_id=flow_run,
+            flow=flow_of_run(flow_run),
+            mcp_config=mcp_config,
+        )
     else:
         # A login shell, so the operator lands in their normal environment
-        # with EPHOR_TICKET already exported for whatever they start by hand.
+        # with EPHOR_TICKET (and the OTel attribution) already exported for
+        # whatever they start by hand.
         command = os.environ.get("SHELL") or "/bin/sh"
-        env = {"EPHOR_TICKET": ticket}
+        env = {"EPHOR_TICKET": ticket, **_otel_env(ticket)}
     if extra_env:
         env = {**extra_env, **env}
     window, pane, window_message = open_window(
@@ -462,7 +577,6 @@ def start(
     )
     # A flow's launch carries its run id, so a later tick that lost the
     # launched write can still find the agent this attempt started.
-    flow_run = (extra_env or {}).get("EPHOR_FLOW_RUN", "")
     eventlog.append(
         eventlog.EventKind.SESSION_STARTED,
         ticket=ticket,
@@ -547,6 +661,7 @@ def resume(
     env = {"EPHOR_PROVIDER": agent.name}
     if ticket:
         env["EPHOR_TICKET"] = ticket
+    env.update(_otel_env(ticket))
     window, pane, message = open_window(name or ticket or agent.name, target, command, env)
     if window is None:
         return StartResult(False, message, worktree=str(target))

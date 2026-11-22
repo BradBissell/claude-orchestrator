@@ -13,6 +13,7 @@ import os
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ephor import __version__
@@ -98,6 +99,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-agent",
         action="store_true",
         help="Open the window on a plain shell instead of launching the agent",
+    )
+    start_p.add_argument(
+        "--mcp-config",
+        default="",
+        metavar="PATH",
+        help="claude only: launch with this MCP profile and no other MCP servers "
+        "(--strict-mcp-config, claude.ai connectors off)",
     )
     start_p.add_argument(
         "--dry-run", action="store_true", help="Show what would happen; touch nothing"
@@ -288,6 +296,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             window_name=args.name,
             launch_agent=not args.no_agent,
             dry_run=bool(args.dry_run),
+            mcp_config=args.mcp_config,
         )
     if args.command == "resume":
         return _cmd_resume(args.sid)
@@ -894,6 +903,8 @@ def _cmd_doctor(*, provider: str = "all") -> int:
             ok(f"board: {len(config.rules)} flow(s)", str(config.path))
         for warning in flows_cli.check_warnings(config):
             warn("board", warning)
+        for problem in flows_cli.mcp_config_problems(config):
+            warn("board", problem)
 
     # Render results.
     icons = {"ok": "[ ok ]", "warn": "[warn]", "fail": "[FAIL]"}
@@ -971,14 +982,33 @@ def _cmd_start(
     window_name: str = "",
     launch_agent: bool = True,
     dry_run: bool,
+    mcp_config: str = "",
 ) -> int:
     """Create the worktree, open the window, launch the agent.
 
     The fields are printed one per line and machine-readably (``key: value``)
     because the callers that matter are scripts and skills, which need the
     window id to rename it and the worktree path to cd into.
+
+    ``--mcp-config`` must name a file that exists: an agent meant to run
+    with a narrow MCP profile must not quietly start with every server
+    instead. For a provider other than claude it is ignored, with a warning.
     """
     from ephor import launcher
+
+    if mcp_config:
+        if not launcher.supports_mcp_config(provider):
+            print(
+                f"ephor: warning: --mcp-config is ignored for provider {provider!r} "
+                "(only claude takes an MCP profile)",
+                file=sys.stderr,
+            )
+            mcp_config = ""
+        elif not Path(mcp_config).expanduser().is_file():
+            print(f"ephor: --mcp-config {mcp_config} does not exist", file=sys.stderr)
+            return 1
+        else:
+            mcp_config = str(Path(mcp_config).expanduser().resolve())
 
     result = launcher.start(
         ticket,
@@ -989,6 +1019,7 @@ def _cmd_start(
         window_name=window_name,
         launch_agent=launch_agent,
         dry_run=dry_run,
+        mcp_config=mcp_config,
     )
     stream = sys.stdout if result.ok else sys.stderr
     print(f"ephor: {result.message}", file=stream)

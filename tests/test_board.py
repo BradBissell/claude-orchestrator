@@ -758,3 +758,48 @@ def test_start_prompt_values_are_capped() -> None:
     prompt = board.render_start_prompt("/x {title}", {"title": "a" * 5000})
     assert len(prompt) == len("/x ") + board.START_PROMPT_VALUE_MAX
     assert prompt.endswith("…")
+
+
+# --- mcp_config ---------------------------------------------------------------------
+
+
+def test_mcp_config_goes_in_flows_and_on_start_flows() -> None:
+    config = _rules(
+        '[flows]\nmcp_config = "~/.claude/mcp-profiles/autonomous.json"\n'
+        '[[flow]]\nname = "a"\non_enter = "Peer Review"\nstart = "/a {ticket}"\n'
+        '[[flow]]\nname = "b"\non_enter = "Peer Review"\nstart = "/b {ticket}"\n'
+        'mcp_config = "/etc/ephor/narrow.json"\n'
+    )
+    assert config.dispatch_ok, config.errors
+    assert config.flows.mcp_config == "~/.claude/mcp-profiles/autonomous.json"
+    a, b = config.rules
+    assert board.effective_mcp_config(a, config.flows) == config.flows.mcp_config
+    assert board.effective_mcp_config(b, config.flows) == "/etc/ephor/narrow.json"
+
+
+def test_mcp_config_must_be_absolute_and_only_on_start_flows() -> None:
+    relative = _rules('[flows]\nmcp_config = "profiles/a.json"\n')
+    assert any("mcp_config must be an absolute path" in e for e in relative.flow_errors)
+    on_command = _rules(
+        '[[flow]]\nname = "x"\non_pr = "merged"\ncommand = "true"\nmcp_config = "/a.json"\n'
+    )
+    assert any("mcp_config apply only to start= flows" in e for e in on_command.flow_errors)
+    empty = _rules('[[flow]]\nname = "x"\non_enter = "QA"\nstart = "/x"\nmcp_config = ""\n')
+    assert any("mcp_config must be a path" in e for e in empty.flow_errors)
+
+
+def test_mcp_config_on_a_non_claude_flow_is_a_warning() -> None:
+    config = _rules(
+        '[flows]\nmcp_config = "/a.json"\n'
+        '[[flow]]\nname = "x"\non_enter = "Peer Review"\nstart = "/x"\nprovider = "codex"\n'
+    )
+    assert config.dispatch_ok
+    assert any("ignored for provider 'codex'" in w for w in config.warnings)
+
+
+def test_a_flows_own_mcp_config_is_part_of_what_it_runs() -> None:
+    plain = board.FlowRule(name="r", trigger=Trigger.ON_ENTER, value="QA", start="/a")
+    narrowed = replace(plain, mcp_config="/a.json")
+    assert plain.action_fingerprint != narrowed.action_fingerprint
+    # A rule without one keeps the fingerprint it had before the key existed.
+    assert plain.action_fingerprint == replace(plain, mcp_config="").action_fingerprint

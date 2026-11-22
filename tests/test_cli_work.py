@@ -38,6 +38,30 @@ def test_start_reports_the_branch_and_worktree(
     assert str(tmp_path / "w") in out
 
 
+def test_start_mcp_config_must_exist_and_is_claude_only(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_start(*args: object, **kwargs: object) -> launcher.StartResult:
+        seen.update(kwargs)
+        return launcher.StartResult(True, "created", worktree="w", branch="b", window="@1")
+
+    monkeypatch.setattr(launcher, "start", fake_start)
+    assert main(["start", "DR-1", "--mcp-config", str(tmp_path / "nope.json")]) == 1
+    assert "does not exist" in capsys.readouterr().err
+    assert seen == {}
+
+    profile = tmp_path / "auto.json"
+    profile.write_text("{}")
+    assert main(["start", "DR-1", "--mcp-config", str(profile)]) == 0
+    assert seen["mcp_config"] == str(profile.resolve())
+
+    assert main(["start", "DR-1", "--provider", "codex", "--mcp-config", str(profile)]) == 0
+    assert "ignored for provider 'codex'" in capsys.readouterr().err
+    assert seen["mcp_config"] == ""
+
+
 def test_resume_needs_an_unambiguous_session(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["resume", "nosuch"]) == 1
     assert "no session matching" in capsys.readouterr().err

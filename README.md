@@ -359,6 +359,13 @@ notifications seem too loud or too quiet.
    pushed. `EPHOR_ENV_LINKS=applications/api/.env,applications/ui/.env`
    covers a monorepo that keeps its env files next to the apps that read
    them. `ephor resume <sid>` reopens a finished session in place.
+   `--mcp-config ~/.claude/mcp-profiles/autonomous.json` (claude only)
+   starts the agent with that MCP profile and nothing else
+   (`--strict-mcp-config`, and `ENABLE_CLAUDEAI_MCP_SERVERS=false` to keep
+   the claude.ai connectors out); a path that does not exist is refused
+   rather than quietly widened back to every server. See
+   [Cost by ticket](#cost-by-ticket-opentelemetry) for the attribution every
+   launch carries.
 4. **`ephor work`** — the ticket-shaped view: one row per piece of work,
    with its branch, its PR, its Jira status and how many of its sessions
    are still alive. Survives every one of those sessions dying.
@@ -383,6 +390,40 @@ notifications seem too loud or too quiet.
 
 See [`docs/getting-started.md`](docs/getting-started.md) for a longer
 walkthrough.
+
+### Cost by ticket (OpenTelemetry)
+
+Every agent ephor launches — `ephor start`, `N` on a ticket row, a flow's
+`start =` — gets three OpenTelemetry resource attributes in its
+environment, **appended** to whatever `OTEL_RESOURCE_ATTRIBUTES` ephor's
+own environment already holds (any `ephor.*` keys inherited from a parent
+launch are replaced, not duplicated; values are percent-encoded as the OTel
+spec asks):
+
+| Attribute | Value |
+|---|---|
+| `ephor.ticket` | the ticket key, e.g. `DR-8222` |
+| `ephor.run_id` | the flow run, e.g. `DR-8222.review.10-3` (flow launches only) |
+| `ephor.flow` | the flow's name, e.g. `review` (flow launches only) |
+
+ephor does **not** turn telemetry on. Claude Code only exports when you ask
+it to; to get cost and token metrics broken down by ticket, enable it in
+the environment the agents start from (your shell profile, or tmux's
+global environment) and point it at a collector:
+
+```sh
+export CLAUDE_CODE_ENABLE_TELEMETRY=1
+export OTEL_METRICS_EXPORTER=otlp            # and/or OTEL_LOGS_EXPORTER=otlp
+export OTEL_EXPORTER_OTLP_PROTOCOL=grpc      # or http/protobuf
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
+```
+
+Claude Code's `claude_code.cost.usage` and `claude_code.token.usage`
+metrics then carry `ephor.ticket` (and, for flows, `ephor.run_id` /
+`ephor.flow`), so "what did DR-8222 cost" is a group-by in whatever backend
+the collector feeds. This is real usage from the agent itself;
+`ephor audit`'s equivalent-cost figure is a local estimate from the
+transcripts and needs none of this.
 
 ### Letting the agent name its own row
 

@@ -219,6 +219,34 @@ def test_check_reports_errors_and_a_silent_jira(
     assert "/myself did not answer" in out
 
 
+def test_check_fails_on_a_missing_mcp_profile(
+    jira: dict[str, Issue], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    present = tmp_path / "present.json"
+    present.write_text("{}")
+    _write_board(
+        _BOARD
+        + f'''
+[[flow]]
+name = "review"
+on_enter = "Peer Review"
+start = "/review-pr {{ticket}}"
+mcp_config = "{present}"
+
+[[flow]]
+name = "impl"
+on_enter = "In Progress"
+start = "/implement {{ticket}}"
+mcp_config = "{tmp_path / "missing.json"}"
+'''
+    )
+    assert main(["flows", "check"]) == 1
+    out = capsys.readouterr().out
+    assert "flow review: on_enter='Peer Review'" in out and f"mcp_config='{present}'" in out
+    assert "error: [[flow]] impl: mcp_config" in out and "does not exist" in out
+    assert "[[flow]] review: mcp_config" not in out
+
+
 def test_check_without_jira(capsys: pytest.CaptureFixture[str]) -> None:
     _write_board()
     assert main(["flows", "check"]) == 1

@@ -46,6 +46,10 @@ confirm_ttl = "24h"        # unanswered runs expire
 queue_ttl = "3d"           # a run queued for a slot this long expires
 pr_interval = "5m"         # spacing of the `gh` lookups behind on_pr
 settle = "10m"             # how long a session must sit idle for on_session = "idle"
+# A Claude Code MCP profile for every start= flow (claude only): the agent gets
+# --strict-mcp-config --mcp-config <path> and no claude.ai connectors. A flow
+# can set its own mcp_config. `ephor flows check` errors if the file is missing.
+# mcp_config = "~/.claude/mcp-profiles/autonomous.json"
 
 # Offer a review session when one of your tickets lands in Peer Review.
 # Agent flows (start =) are always confirm-only: approve with `f` then `y`

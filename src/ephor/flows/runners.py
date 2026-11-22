@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Protocol
 
 from ephor import eventlog, launcher
-from ephor.board import FlowRule, FlowSettings
+from ephor.board import FlowRule, FlowSettings, effective_mcp_config
 from ephor.flows.runs import Run, exit_path, exit_tmp_path, log_path, valid_run_id
 from ephor.launcher import StartResult
 
@@ -63,6 +63,7 @@ class StartFn(Protocol):
         detached: bool,
         target_session: str,
         extra_env: dict[str, str] | None,
+        mcp_config: str,
     ) -> StartResult: ...
 
 
@@ -107,6 +108,7 @@ def _start(
     detached: bool,
     target_session: str,
     extra_env: dict[str, str] | None,
+    mcp_config: str,
 ) -> StartResult:
     return launcher.start(
         ticket_raw,
@@ -119,6 +121,7 @@ def _start(
         detached=detached,
         target_session=target_session,
         extra_env=extra_env,
+        mcp_config=mcp_config,
     )
 
 
@@ -236,6 +239,17 @@ def _launch_agent(
         return LaunchOutcome(False, "rendered prompt begins with '-'", fatal=True)
     if repo is None:
         return LaunchOutcome(False, "no repo")
+    mcp_config = effective_mcp_config(rule, settings)
+    if (
+        mcp_config
+        and launcher.supports_mcp_config(rule.provider)
+        and not Path(mcp_config).expanduser().is_file()
+    ):
+        # Never a fall back to the agent's full set of MCP servers: the
+        # profile is what this flow was approved to run with. Retrying
+        # cannot conjure the file, so the run fails at once (fix it, then
+        # `ephor flows retry`).
+        return LaunchOutcome(False, f"mcp_config {mcp_config} does not exist", fatal=True)
     name = window_name(run.ticket, run.flow)
     extra = flow_env(run, payload)
 
@@ -253,6 +267,7 @@ def _launch_agent(
             detached=True,
             target_session=settings.tmux_session,
             extra_env=extra,
+            mcp_config=mcp_config,
         )
         if not result.ok:
             return LaunchOutcome(False, result.message)
@@ -260,7 +275,14 @@ def _launch_agent(
 
     # The ticket's own worktree (it already exists, so there is nothing for
     # launcher.start to create), or a repo root for a worktree = false rule.
-    command, env = launcher.agent_invocation(rule.provider, ticket=run.ticket, prompt=prompt)
+    command, env = launcher.agent_invocation(
+        rule.provider,
+        ticket=run.ticket,
+        prompt=prompt,
+        run_id=run.run_id,
+        flow=run.flow,
+        mcp_config=mcp_config,
+    )
     window, pane, message = tools.open_window(
         name,
         repo,
