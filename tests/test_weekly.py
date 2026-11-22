@@ -187,8 +187,9 @@ def test_throughput_lead_time_and_rework() -> None:
 
 def test_human_wait_is_session_waits_plus_confirm_latency() -> None:
     w46, w47 = _report().weeks
-    # 10m permission + 30m answer (ended with the session) + 20m confirm.
-    assert w46.human_wait_min == [pytest.approx(60.0)]
+    # 10m permission + 20m confirm. The 30m answer the session ended in
+    # was never given: it is not a wait on the human.
+    assert w46.human_wait_min == [pytest.approx(30.0)]
     assert w46.confirm_sec == [1200.0]
     assert w47.human_wait_min == [0.0]
     # The expired DR-4 confirmation is not a latency.
@@ -439,6 +440,39 @@ def test_a_done_ticket_is_charged_only_the_sessions_of_its_own_cycle() -> None:
     assert any("no start time" in n for n in report.notes)
 
 
+def test_a_wait_left_open_for_days_is_capped_and_counted() -> None:
+    events = [
+        _move("DR-1", _at(16, 9), "To Do", "In Progress"),
+        Event(EventKind.SESSION_STARTED, _at(16, 9), session_id="s1", ticket="DR-1"),
+        # Left at a question from Monday evening to Wednesday morning.
+        _status("s1", _at(16, 18), "WORKING", "WAITING_ANSWER"),
+        _status("s1", _at(18, 9), "WAITING_ANSWER", "WORKING"),
+        _status("s1", _at(18, 10), "WORKING", "WAITING_PERMISSION"),
+        _status("s1", _at(18, 10, 15), "WAITING_PERMISSION", "WORKING"),
+        _move("DR-1", _at(18, 12), "In Progress", "Done"),
+    ]
+    report = weekly.compute(events, now=NOW, weeks=1, board=BOARD)
+    (week,) = report.weeks
+    assert week.human_wait_min == [8 * 60.0 + 15.0]
+    assert report.waits_capped == 1
+    assert any("1 session wait(s) longer than 8h" in n for n in report.notes)
+    uncapped = weekly.compute(events, now=NOW, weeks=1, board=BOARD, wait_cap_sec=None)
+    assert uncapped.weeks[0].human_wait_min == [39 * 60.0 + 15.0]
+    assert uncapped.waits_capped == 0
+
+
+def test_a_wait_that_ends_with_the_session_dying_is_not_a_wait() -> None:
+    events = [
+        Event(EventKind.SESSION_STARTED, _at(16, 9), session_id="s1", ticket="DR-1"),
+        _status("s1", _at(16, 10), "WORKING", "WAITING_PERMISSION"),
+        _status("s1", _at(16, 11), "WAITING_PERMISSION", "DEAD"),
+        Event(EventKind.SESSION_STARTED, _at(16, 12), session_id="s2", ticket="DR-1"),
+        _status("s2", _at(16, 13), "WORKING", "WAITING_ANSWER"),
+        Event(EventKind.SESSION_ENDED, _at(16, 14), session_id="s2"),
+    ]
+    assert weekly.session_waits(events, {"s1": "DR-1", "s2": "DR-1"}, NOW) == []
+
+
 # --- the CLI ---------------------------------------------------------------------
 
 
@@ -508,6 +542,8 @@ def test_audit_weekly_text(
         assert label in out
     assert "not a bill" in out
     assert main(["audit", "--weekly", "--weeks", "0"]) == 2
+    assert main(["audit", "--weekly", "--wait-cap", "soon"]) == 2
+    assert main(["audit", "--weekly", "--wait-cap", "off"]) == 0
 
 
 def test_audit_weekly_charges_each_done_its_own_cycles_sessions(

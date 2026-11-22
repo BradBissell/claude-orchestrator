@@ -422,7 +422,7 @@ tmux new-window -d -n attention 'watch -c -n 1800 ephor attention'
    |---|---|
    | Done tickets | moves into a done-category status the flows tick logged (tickets, not PRs) |
    | lead time | first move into an in-progress status → Done, per Done ticket. A ticket that came onto the board already in progress (a board of *your* tickets usually first sees one as it is assigned and started) starts at Jira's status-category change date instead, and the notes say how many did; one with no known start is left out, never counted as zero |
-   | human wait / Done | minutes the ticket's sessions sat in `WAITING_PERMISSION` / `WAITING_ANSWER`, plus the confirm latency of its flow runs |
+   | human wait / Done | minutes the ticket's sessions sat in `WAITING_PERMISSION` / `WAITING_ANSWER`, plus the confirm latency of its flow runs. One wait counts at most `--wait-cap` (default 8h; `off` to disable) and the notes say how many were capped; a wait that ended with its session killed, closed or DEAD was never answered and is not counted |
    | confirm latency | flow run created awaiting confirmation → approved or denied (an expiry is not an answer) |
    | agent success | merged ÷ (merged + closed-unmerged) PRs, deduped across the dashboard's and the tick's lines |
    | rework | backward lane moves (Review → In Progress, Done reopened), and how many Done tickets had one |

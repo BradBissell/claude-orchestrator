@@ -46,7 +46,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -68,6 +68,11 @@ CLOSE_REASONS = (
 UNRECORDED = "unrecorded"
 
 WAITING = frozenset({"WAITING_PERMISSION", "WAITING_ANSWER"})
+_DEAD = "DEAD"
+# One wait longer than this is counted as this long: a session left at a
+# prompt overnight (or over a weekend) is a window nobody was looking at,
+# not a measure of the load on the human. ``ephor audit --wait-cap``.
+DEFAULT_WAIT_CAP_SEC = 8 * 3600.0
 _IN_PROGRESS = "indeterminate"  # Jira's status-category key
 _DONE = "done"
 _NEW = "new"
@@ -398,7 +403,9 @@ def session_waits(
 
     A session first seen already waiting is known to have been waiting
     since at least that sighting (its ``A → B`` line names A). A spell still
-    open is cut at ``now``; one that ended with the session ends there. Only
+    open is cut at ``now``. A spell that ended with the session (killed,
+    closed, gone DEAD) is dropped: nobody answered it, so it measures how
+    long a window was left open, not how long the work waited on you. Only
     what the dashboard saw continuously counts: a restart re-sights every
     session, and a spell open across it is dropped rather than guessed.
     """
@@ -427,11 +434,11 @@ def session_waits(
                 continue
             before, after = match.group(1), match.group(2)
             status, since = state.get(sid, (before, when))
-            close(sid, status or before, since, when)
+            if after.upper() != _DEAD:
+                close(sid, status or before, since, when)
             state[sid] = (after, when)
-        elif event.kind is eventlog.EventKind.SESSION_ENDED and sid in state:
-            status, since = state.pop(sid)
-            close(sid, status, since, when)
+        elif event.kind is eventlog.EventKind.SESSION_ENDED:
+            state.pop(sid, None)
     for sid, (status, since) in state.items():
         close(sid, status, since, max(now, since))
     return spells
@@ -623,6 +630,8 @@ class Report:
     reviewers: dict[str, FindingStats]
     labels: dict[str, FindingStats]
     notes: list[str]
+    waits_capped: int = 0
+    wait_cap_sec: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -634,6 +643,7 @@ class Report:
                 "by_reviewer": {k: v.to_dict() for k, v in self.reviewers.items()},
                 "by_label": {k: v.to_dict() for k, v in self.labels.items()},
             },
+            "waits_capped": {"n": self.waits_capped, "cap_sec": self.wait_cap_sec},
             "notes": list(self.notes),
             "cost_note": "equivalent API cost at list price — not a bill",
         }
@@ -648,6 +658,7 @@ def compute(
     work_sessions: Mapping[str, Iterable[str]] | None = None,
     session_costs: Mapping[str, Sequence[SessionCost]] | None = None,
     findings: Iterable[Finding] = (),
+    wait_cap_sec: float | None = DEFAULT_WAIT_CAP_SEC,
 ) -> Report:
     """Fold the tape (and the cost and findings joined to it) into ``weeks`` ISO weeks.
 
@@ -661,6 +672,9 @@ def compute(
     the work in flight on it now is not charged to the last Done. A cycle
     none of whose sessions are known is left out of the $ figures rather
     than counted as free.
+
+    ``wait_cap_sec`` caps each session wait (not a confirm latency, which
+    ``confirm_ttl`` already bounds); None or 0 leaves them uncapped.
     """
     weeks = max(1, weeks)
     starts = week_starts(now, weeks)
@@ -680,7 +694,14 @@ def compute(
 
     all_moves = moves(events, board)
     tickets = session_tickets(events, work_sessions)
-    waits = session_waits(events, tickets, now) + confirm_waits(events)
+    waits: list[Interval] = []
+    capped = 0
+    for wait in session_waits(events, tickets, now):
+        if wait_cap_sec and wait.seconds > wait_cap_sec:
+            wait = replace(wait, end=wait.start + timedelta(seconds=wait_cap_sec))
+            capped += wait.end >= window_start
+        waits.append(wait)
+    waits += confirm_waits(events)
     notes: list[str] = []
 
     for done in completions(all_moves):
@@ -789,8 +810,14 @@ def compute(
         )
     notes.append(
         "human wait counts WAITING_* time only while the dashboard was running (it is the "
-        "one writer of session status lines), plus flow confirm latency"
+        "one writer of session status lines), plus flow confirm latency; a wait that ended "
+        "with its session (killed, closed, DEAD) is not counted"
     )
+    if capped and wait_cap_sec:
+        notes.append(
+            f"{capped} session wait(s) longer than {wait_cap_sec / 3600:g}h were counted as "
+            f"{wait_cap_sec / 3600:g}h (--wait-cap)"
+        )
     if session_costs is None:
         notes.append("cost not computed")
     else:
@@ -816,4 +843,6 @@ def compute(
         reviewers=by_reviewer(in_window),
         labels=by_label(in_window),
         notes=notes,
+        waits_capped=capped,
+        wait_cap_sec=wait_cap_sec or None,
     )

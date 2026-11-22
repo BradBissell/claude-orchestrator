@@ -165,6 +165,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--weeks", type=int, default=4, help="With --weekly: how many weeks (default: 4)"
     )
     audit_p.add_argument("--json", action="store_true", help="With --weekly: emit JSON")
+    audit_p.add_argument(
+        "--wait-cap",
+        default="8h",
+        help="With --weekly: count one session wait as at most this long, e.g. 4h, 1d; "
+        "'off' for no cap (default: 8h)",
+    )
 
     attention_p = subparsers.add_parser(
         "attention", help="Everything waiting on you, best first, with where to go for each"
@@ -352,7 +358,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "attention":
         return _cmd_attention(as_json=bool(args.json))
     if args.command == "audit" and args.weekly:
-        return _cmd_audit_weekly(weeks=args.weeks, as_json=bool(args.json))
+        return _cmd_audit_weekly(weeks=args.weeks, as_json=bool(args.json), wait_cap=args.wait_cap)
     if args.command == "audit":
         return _cmd_audit(
             ticket=args.ticket,
@@ -1525,7 +1531,7 @@ def _cmd_close_reason(ticket: str, reason: str, *, pr: int = 0) -> int:
     return 0
 
 
-def _cmd_audit_weekly(*, weeks: int, as_json: bool) -> int:
+def _cmd_audit_weekly(*, weeks: int, as_json: bool, wait_cap: str = "8h") -> int:
     """Factory metrics per ISO week, from the event log, the audit's cost and review findings."""
     import json as _json
     from collections import defaultdict
@@ -1536,6 +1542,12 @@ def _cmd_audit_weekly(*, weeks: int, as_json: bool) -> int:
     if weeks < 1:
         print("ephor: --weeks must be at least 1", file=sys.stderr)
         return 2
+    cap: float | None = None
+    if wait_cap.strip().lower() not in ("off", "none", "0"):
+        cap = _parse_duration(wait_cap)
+        if cap is None or cap <= 0:
+            print(f"ephor: --wait-cap {wait_cap!r} is not a duration (e.g. 8h)", file=sys.stderr)
+            return 2
     now = datetime.now(UTC)
     config = board.load()
     settings = config.board if config is not None and config.lanes_ok else None
@@ -1557,6 +1569,7 @@ def _cmd_audit_weekly(*, weeks: int, as_json: bool) -> int:
         work_sessions=work,
         session_costs=dict(costs),
         findings=review_findings.read().findings,
+        wait_cap_sec=cap,
     )
     if unpriced:
         report.notes.append(f"tokens counted but not priced for: {', '.join(sorted(unpriced))}")
