@@ -8,7 +8,10 @@ per week, from the tape ephor already keeps:
 
 * **Done tickets per week** — tickets, not PRs: a PR is a means.
 * **Lead time** In Progress → Done, and **cycle time per lane** — from the
-  ``ticket_transitioned`` lines the flows tick writes.
+  ``ticket_transitioned`` lines the flows tick writes. A ticket that came
+  onto the board already in progress (a board of "my tickets" sees most
+  tickets first the moment they are assigned and started) starts at Jira's
+  status-category change date, and the report counts how many did.
 * **Human wait per Done ticket** — minutes its sessions spent in
   ``WAITING_PERMISSION`` / ``WAITING_ANSWER`` (the dashboard's
   ``status_changed`` lines) plus the confirm latency of its flow runs
@@ -33,9 +36,8 @@ the outlier" ceiling a promise can be made against.
 tickets a month. "p50 2d (n=3)" is honest; "p50 2d" from three tickets reads
 like a trend.
 
-**Unobserved is excluded, not zero.** A ticket that appeared on the board
-already in progress has no observed start, so it has no lead time — it is
-counted in the notes, not as a zero. Waits are only seen while the dashboard
+**Unobserved is excluded, not zero.** A ticket whose start is unknown has
+no lead time — it is counted in the notes, not as a zero. Waits are only seen while the dashboard
 runs (it is the only writer of session status lines), and the report says so.
 """
 
@@ -132,6 +134,9 @@ class Move:
     from_index: int
     to_index: int
     appeared: bool
+    # A ticket new to the board: when Jira says its status category last
+    # changed (an estimate of when its current spell began), else None.
+    entered_at: datetime | None = None
 
     @property
     def backward(self) -> bool:
@@ -215,6 +220,7 @@ def moves(events: Iterable[eventlog.Event], board: BoardSettings | None = None) 
                 from_index=from_index,
                 to_index=to_index,
                 appeared=appeared,
+                entered_at=_parse(str(extra.get("entered_at") or "")) if appeared else None,
             )
         )
     found.sort(key=lambda m: m.at)
@@ -227,8 +233,11 @@ class Completion:
 
     ticket: str
     done_at: datetime
-    started_at: datetime | None  # None: the start of this cycle was never observed
+    started_at: datetime | None  # None: the start of this cycle is unknown
     backward_moves: int
+    # The start is Jira's category-change date for a ticket that came into
+    # view already in progress, not a move the tick saw.
+    start_estimated: bool = False
 
 
 def completions(all_moves: Sequence[Move]) -> list[Completion]:
@@ -253,9 +262,15 @@ def completions(all_moves: Sequence[Move]) -> list[Completion]:
                 cycle.append(move)
                 continue
             start: datetime | None = None
+            estimated = False
             for earlier in cycle:
                 if earlier.appeared and earlier.to_category == _IN_PROGRESS:
-                    break  # already under way when it came into view
+                    # Already under way when it came into view (the usual case
+                    # for a board of "my tickets": assigned as it is started).
+                    # Jira's category-change date is when it left to-do.
+                    if earlier.entered_at is not None and earlier.entered_at <= move.at:
+                        start, estimated = earlier.entered_at, True
+                    break
                 if (
                     not earlier.appeared
                     and earlier.to_category == _IN_PROGRESS
@@ -269,6 +284,7 @@ def completions(all_moves: Sequence[Move]) -> list[Completion]:
                     done_at=move.at,
                     started_at=start,
                     backward_moves=sum(1 for m in cycle if m.backward),
+                    start_estimated=estimated,
                 )
             )
             cycle = []
@@ -284,7 +300,9 @@ def lane_visits(all_moves: Sequence[Move]) -> list[tuple[str, datetime, float]]:
     visits: list[tuple[str, datetime, float]] = []
     for history in by_ticket.values():
         for entered, left in itertools.pairwise(history):
-            if entered.appeared or not entered.to_lane:
+            # A visit that began before ephor saw it has no entry time; time
+            # spent in a done status is not cycle time.
+            if entered.appeared or not entered.to_lane or entered.to_category == _DONE:
                 continue
             visits.append((entered.to_lane, left.at, (left.at - entered.at).total_seconds()))
     return visits
@@ -325,7 +343,9 @@ def session_waits(
 
     A session first seen already waiting is known to have been waiting
     since at least that sighting (its ``A → B`` line names A). A spell still
-    open is cut at ``now``; one that ended with the session ends there.
+    open is cut at ``now``; one that ended with the session ends there. Only
+    what the dashboard saw continuously counts: a restart re-sights every
+    session, and a spell open across it is dropped rather than guessed.
     """
     state: dict[str, tuple[str, datetime]] = {}
     spells: list[Interval] = []
@@ -341,7 +361,11 @@ def session_waits(
         if not sid or when is None:
             continue
         if event.kind is eventlog.EventKind.SESSION_STARTED:
-            state.setdefault(sid, ("", when))
+            # A sighting of a session already being tracked is a dashboard
+            # restart: whatever happened while it was closed is unseen. The
+            # open spell is dropped, not stretched across the gap — an
+            # answer given meanwhile must not read as hours of waiting.
+            state[sid] = ("", when)
         elif event.kind is eventlog.EventKind.STATUS_CHANGED:
             match = _ARROW.match(event.detail)
             if match is None:
@@ -455,6 +479,7 @@ class Week:
     done: list[str] = field(default_factory=list)
     lead_sec: list[float] = field(default_factory=list)
     no_start: int = 0
+    estimated_start: int = 0
     human_wait_min: list[float] = field(default_factory=list)
     confirm_sec: list[float] = field(default_factory=list)
     merged: int = 0
@@ -476,7 +501,11 @@ class Week:
             "start": self.start.isoformat(),
             "partial": self.partial,
             "done": {"n": len(self.done), "tickets": sorted(self.done)},
-            "lead_time_sec": {**spread(self.lead_sec), "no_observed_start": self.no_start},
+            "lead_time_sec": {
+                **spread(self.lead_sec),
+                "no_observed_start": self.no_start,
+                "estimated_start": self.estimated_start,
+            },
             "human_wait_min_per_done": spread(self.human_wait_min),
             "confirm_latency_sec": spread(self.confirm_sec),
             "agent_success": {
@@ -578,6 +607,7 @@ def compute(
             target.human_wait_min.append(waited / 60.0)
             if done.started_at is not None:
                 target.lead_sec.append((done.done_at - done.started_at).total_seconds())
+                target.estimated_start += done.start_estimated
             else:
                 target.no_start += 1
             if done.backward_moves:
@@ -639,10 +669,17 @@ def compute(
         week.findings = stats(per_week.get(week.label, []))
     total.findings = stats(in_window)
 
+    if total.estimated_start:
+        notes.append(
+            f"{total.estimated_start} of {len(total.lead_sec)} lead time(s) start at Jira's "
+            "status-category change date: the ticket was already in progress when it came "
+            "onto the board"
+        )
     if total.no_start:
         notes.append(
-            f"{total.no_start} Done ticket(s) have no observed start (already in progress "
-            "when first seen, or never in progress): no lead time for them"
+            f"{total.no_start} Done ticket(s) have no known start (already in progress when "
+            "first seen, before ephor logged Jira's date for it, or never in progress): no "
+            "lead time for them"
         )
     if not all_moves:
         notes.append(

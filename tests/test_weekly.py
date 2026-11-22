@@ -194,6 +194,21 @@ def test_human_wait_is_session_waits_plus_confirm_latency() -> None:
     assert w47.confirm_sec == []
 
 
+def test_a_dashboard_restart_does_not_stretch_a_wait_across_the_gap() -> None:
+    events = [
+        Event(EventKind.SESSION_STARTED, _at(16, 9), session_id="s9", ticket="DR-1"),
+        _status("s9", _at(16, 10), "WORKING", "WAITING_ANSWER"),
+        # The dashboard closes; the answer comes; it reopens at 15:00.
+        Event(EventKind.SESSION_STARTED, _at(16, 15), session_id="s9", ticket="DR-1"),
+        _status("s9", _at(16, 16), "WORKING", "IDLE"),
+        # Seen continuously this time: ten minutes.
+        _status("s9", _at(16, 17), "IDLE", "WAITING_PERMISSION"),
+        _status("s9", _at(16, 17, 10), "WAITING_PERMISSION", "WORKING"),
+    ]
+    spells = weekly.session_waits(events, {"s9": "DR-1"}, NOW)
+    assert [(w.kind, w.seconds) for w in spells] == [("WAITING_PERMISSION", 600.0)]
+
+
 def test_agent_success_dedupes_and_buckets_close_reasons() -> None:
     report = _report()
     w46, w47 = report.weeks
@@ -223,11 +238,35 @@ def test_json_shape_carries_n_with_every_figure() -> None:
         "p50": 259200.0,
         "p85": 259200.0,
         "no_observed_start": 0,
+        "estimated_start": 0,
     }
     assert w46["agent_success"] == {"merged": 1, "closed_unmerged": 0, "n": 1, "rate": 1.0}
     assert data["total"]["done"]["n"] == 2
     assert data["cost_note"].endswith("not a bill")
     json.dumps(data)
+
+
+def test_a_ticket_that_appears_in_progress_starts_at_jiras_date() -> None:
+    appeared = _move("DR-6", _at(17), "", "In Progress")
+    assert appeared.extra is not None
+    appeared.extra["entered_at"] = _at(16, 12)
+    events = [
+        appeared,
+        _move("DR-6", _at(18, 12), "In Progress", "Done"),
+        # A ticket's time in Done is not cycle time.
+        Event(
+            EventKind.TICKET_TRANSITIONED,
+            _at(19, 6),
+            ticket="DR-6",
+            extra={"from_status": "Done", "to_status": "Closed", "to_category": "done"},
+        ),
+    ]
+    report = weekly.compute(events, now=NOW, weeks=1, board=BOARD)
+    (week,) = report.weeks
+    assert week.lead_sec == [2 * 86400.0]
+    assert (week.estimated_start, week.no_start) == (1, 0)
+    assert any("status-category change date" in n for n in report.notes)
+    assert "Done" not in report.lanes
 
 
 def test_old_lines_without_categories_fall_back_on_the_board() -> None:

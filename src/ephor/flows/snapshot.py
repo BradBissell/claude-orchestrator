@@ -394,6 +394,11 @@ class Transition:
     # apart without re-reading a board.toml that may have changed since.
     from_category: str = ""
     to_category: str = ""
+    # For a ticket new to the board: Jira's statuscategorychangedate, the
+    # earliest its current status *category* can have begun (for a ticket
+    # that appears already in progress, an estimate of when work started).
+    # "" for a move, whose time is the tick that saw it.
+    entered_at: str = ""
 
     @property
     def detail(self) -> str:
@@ -660,6 +665,7 @@ def advance(
                         seq=seq,
                         appeared=True,
                         to_category=fresh.status_category,
+                        entered_at=issue.status_changed_at,
                     )
                 )
             continue
@@ -767,6 +773,7 @@ def log_transitions(
             from_category=move.from_category,
             to_category=move.to_category,
             previous_at=previous_at,
+            **({"entered_at": move.entered_at} if move.entered_at else {}),
             **lanes,
         )
 

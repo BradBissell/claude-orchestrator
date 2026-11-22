@@ -435,7 +435,13 @@ def test_logged_transitions_carry_categories_and_the_lanes_of_the_time() -> None
         first,
         [
             _issue("DR-1", "In Progress", "3", status_category="indeterminate"),
-            _issue("DR-2", "Closed", "40", status_category="done"),
+            _issue(
+                "DR-2",
+                "Closed",
+                "40",
+                status_category="done",
+                status_changed_at="2026-09-30T08:00:00+00:00",
+            ),
         ],
         now=T0 + timedelta(minutes=1),
     )
@@ -452,6 +458,9 @@ def test_logged_transitions_carry_categories_and_the_lanes_of_the_time() -> None
     assert new.extra["appeared"] is True
     assert new.extra["from_lane"] == "" and new.extra["from_lane_index"] == -1
     assert (new.extra["to_lane"], new.extra["to_category"]) == ("Done", "done")
+    # New to the board: Jira's category-change date, the earliest it began.
+    assert new.extra["entered_at"] == "2026-09-30T08:00:00+00:00"
+    assert "entered_at" not in back.extra
 
 
 def test_logged_transitions_without_a_board_keep_the_old_shape() -> None:
