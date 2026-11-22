@@ -203,6 +203,7 @@ which repo to ask `gh` about.
 | `pr_interval` | `"5m"` | Minimum spacing between rounds of `gh` lookups for `on_pr` rules. |
 | `settle` | `"10m"` | How long a session must be continuously idle for `on_session = "idle"`. |
 | `mcp_config` | `""` | A Claude Code MCP profile (an `--mcp-config` JSON file, absolute or `~`) for every `start =` flow that doesn't set its own. The agent is launched with `--strict-mcp-config --mcp-config <path>` and `ENABLE_CLAUDEAI_MCP_SERVERS=false`, so the profile is its *only* source of MCP servers. Claude only: other providers ignore it, and `ephor flows check` warns. Like a flow's own `mcp_config`, it is part of what every flow inheriting it runs: editing it — the setting or the file's contents — expires their pending runs. The file must be yours and not writable by group or others (`chmod 600`), or the run fails at launch. |
+| `env_drop` | `[]` | More environment variables every agent launch unsets, on top of the default list: `EPHOR_JIRA_TOKEN`, `JIRA_API_TOKEN`, `ATLASSIAN_API_TOKEN`, `CONFLUENCE_API_TOKEN`, `EPHOR_NOTIFY_TOKEN`, `EPHOR_NOTIFY_URL`. An agent window would otherwise inherit them from tmux's global environment. Applies to every agent ephor starts (`ephor start`, `ephor resume`, `start =` flows, `N` on a ticket row); `command =` flows and `ephor start --no-agent` shells keep them. Example: `env_drop = ["GH_TOKEN", "AWS_SECRET_ACCESS_KEY"]`. |
 
 Durations are `"90s"`, `"30m"`, `"1h30m"`, `"2d"`, or a number of seconds.
 

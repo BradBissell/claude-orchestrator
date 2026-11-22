@@ -12,6 +12,12 @@ import pytest
 
 from ephor import gitinfo, launcher, work_items
 
+# What every agent command starts with: the tokens it must not inherit.
+DROP = (
+    "env -u EPHOR_JIRA_TOKEN -u JIRA_API_TOKEN -u ATLASSIAN_API_TOKEN "
+    "-u CONFLUENCE_API_TOKEN -u EPHOR_NOTIFY_TOKEN -u EPHOR_NOTIFY_URL "
+)
+
 
 def test_normalize_ticket_accepts_keys_and_rejects_everything_else() -> None:
     assert launcher.normalize_ticket("dr-8222") == "DR-8222"
@@ -325,7 +331,7 @@ def test_resume_uses_the_providers_own_flag(
     monkeypatch.setattr(launcher, "open_window", fake_window)
     result = launcher.resume("abc123", provider="claude", cwd=str(tmp_path), ticket="DR-1")
     assert result.ok is True
-    assert seen["command"] == "claude --resume abc123"
+    assert seen["command"] == DROP + "claude --resume abc123"
 
 
 def test_resume_keeps_the_mcp_profile_and_otel_tags_it_was_launched_with(
@@ -354,7 +360,9 @@ def test_resume_keeps_the_mcp_profile_and_otel_tags_it_was_launched_with(
         trusted_profiles=[str(profile)],
     )
     assert result.ok is True
-    assert seen["command"] == (f"claude --resume abc123 --strict-mcp-config --mcp-config {profile}")
+    assert seen["command"] == (
+        f"{DROP}claude --resume abc123 --strict-mcp-config --mcp-config {profile}"
+    )
     env = seen["env"]
     assert env["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
     assert env["OTEL_RESOURCE_ATTRIBUTES"] == (
@@ -730,19 +738,19 @@ def test_start_passes_detached_and_target_through(
     assert result.pane == "%2"
     assert seen["detached"] is True
     assert seen["target_session"] == "work"
-    assert seen["command"] == "claude '/review-pr DR-1'"
+    assert seen["command"] == DROP + "claude '/review-pr DR-1'"
 
 
 def test_agent_invocation_quotes_the_prompt_and_declares_the_ticket() -> None:
     command, env = launcher.agent_invocation("claude", ticket="DR-1", prompt="it's $HOME")
-    assert command == "claude 'it'\"'\"'s $HOME'"
+    assert command == DROP + "claude 'it'\"'\"'s $HOME'"
     assert env == {
         "EPHOR_PROVIDER": "claude",
         "EPHOR_TICKET": "DR-1",
         "OTEL_RESOURCE_ATTRIBUTES": "ephor.ticket=DR-1",
     }
     command, env = launcher.agent_invocation("claude", ticket="")
-    assert command == "claude"
+    assert command == DROP + "claude"
     assert env == {"EPHOR_PROVIDER": "claude"}
     with pytest.raises(KeyError):
         launcher.agent_invocation("notanagent", ticket="DR-1")
@@ -816,11 +824,11 @@ def test_mcp_config_is_appended_after_the_prompt_for_claude_only() -> None:
     home = str(Path("~").expanduser())
     # After the prompt: --mcp-config takes any number of values.
     assert command == (
-        f"claude '/review-pr DR-1' --strict-mcp-config --mcp-config {home}/profiles/auto.json"
+        f"{DROP}claude '/review-pr DR-1' --strict-mcp-config --mcp-config {home}/profiles/auto.json"
     )
     assert env["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
     command, env = launcher.agent_invocation("codex", ticket="DR-1", mcp_config="/x.json")
-    assert command == "codex"
+    assert command == DROP + "codex"
     assert "ENABLE_CLAUDEAI_MCP_SERVERS" not in env
 
 
@@ -904,3 +912,46 @@ def test_open_window_does_not_run_a_command_hidden_in_the_directory_name(
         assert not marker.exists()
     finally:
         subprocess.run([*tmux, "kill-server"], check=False, capture_output=True)
+
+
+# --- secrets stay out of agents ------------------------------------------------
+
+
+def test_every_agent_launch_unsets_the_tokens_ephor_holds() -> None:
+    command, env = launcher.agent_invocation("claude", ticket="DR-1", prompt="/x")
+    assert command == DROP + "claude /x"
+    assert not set(env) & set(launcher.DEFAULT_ENV_DROP)
+
+
+@pytest.mark.skipif(not shutil.which("env"), reason="no env(1)")
+def test_the_agent_process_really_starts_without_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the launch line through a shell, with a stand-in for the agent binary."""
+    for name in launcher.DEFAULT_ENV_DROP:
+        monkeypatch.setenv(name, "secret")
+    monkeypatch.setenv("KEEP_ME", "yes")
+    command, _ = launcher.agent_invocation("claude", ticket="DR-1")
+    shown = subprocess.run(
+        ["sh", "-c", command.replace("claude", "printenv", 1)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "secret" not in shown
+    assert "KEEP_ME=yes" in shown
+
+
+def test_flows_env_drop_extends_the_defaults(tmp_path: Path) -> None:
+    config_dir = tmp_path / "config"
+    config_dir.mkdir(exist_ok=True)
+    (config_dir / "board.toml").write_text('[flows]\nenv_drop = ["GH_TOKEN", "JIRA_API_TOKEN"]\n')
+    names = launcher.agent_env_drop()
+    assert names == (*launcher.DEFAULT_ENV_DROP, "GH_TOKEN")
+    command, _ = launcher.agent_invocation("codex", ticket="DR-1")
+    assert command == DROP.rstrip() + " -u GH_TOKEN codex"
+
+
+def test_env_drop_must_be_variable_names() -> None:
+    from ephor import board
+
+    config = board.parse({"flows": {"env_drop": ["OK", "not ok"]}})
+    assert any("env_drop must be a list" in e for e in config.flow_errors)

@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from ephor import board, eventlog, github, jira_api, work_items
+from ephor import board, eventlog, github, jira_api, launcher, work_items
 from ephor.board import BoardConfig
 from ephor.filelock import locked
 from ephor.flows import runners, runs
@@ -557,7 +557,7 @@ def test_an_approved_start_flow_opens_an_agent_in_the_repo_root(world: World, re
     assert [a.verb for a in result.actions] == ["dispatched"]
     (window,) = world.launch.windows
     assert window["cwd"] == repo
-    assert window["command"] == "claude '/review-pr DR-1'"
+    assert window["command"] == launcher.env_drop_prefix() + "claude '/review-pr DR-1'"
     assert window["env"]["EPHOR_TICKET"] == "DR-1"
     assert window["env"]["EPHOR_PROVIDER"] == "claude"
     assert window["env"]["EPHOR_FLOW_RUN"] == "DR-1.review.10-1"

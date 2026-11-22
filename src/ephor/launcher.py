@@ -490,7 +490,8 @@ def _with_launch_env(
     The run, flow and MCP profile also go into the environment as
     ``EPHOR_FLOW_RUN`` / ``EPHOR_FLOW`` / ``EPHOR_MCP_CONFIG``: the hook writes
     them into the session's state file, which is how :func:`resume` later
-    starts the session the way it was launched.
+    starts the session the way it was launched. The command starts with
+    :func:`env_drop_prefix`, so the agent never inherits ephor's tokens.
     """
     env = {"EPHOR_PROVIDER": provider}
     if ticket:
@@ -505,7 +506,49 @@ def _with_launch_env(
         command = f"{command} --strict-mcp-config --mcp-config {shlex.quote(path)}"
         env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
         env["EPHOR_MCP_CONFIG"] = path
-    return command, env
+    return f"{env_drop_prefix()}{command}", env
+
+
+# --- secrets the agent does not get --------------------------------------------
+#
+# An agent window inherits the tmux server's global environment, which holds
+# whatever the shell that started tmux exported — typically the Jira token
+# ephor's own Jira reads use. The agent has no business with it (and anything
+# that prompt-injects the agent would have it too), so every agent launch
+# unsets these. `command =` flows and `ephor start --no-agent` shells are
+# yours, not an agent's, and keep them.
+
+DEFAULT_ENV_DROP: tuple[str, ...] = (
+    "EPHOR_JIRA_TOKEN",
+    "JIRA_API_TOKEN",
+    "ATLASSIAN_API_TOKEN",
+    "CONFLUENCE_API_TOKEN",
+    "EPHOR_NOTIFY_TOKEN",
+    "EPHOR_NOTIFY_URL",
+)
+
+
+def agent_env_drop() -> tuple[str, ...]:
+    """The variables an agent launch unsets: the defaults plus ``[flows] env_drop``."""
+    from ephor import board  # board imports this module
+
+    extra: tuple[str, ...] = ()
+    config = board.load()
+    if config is not None:
+        extra = config.flows.env_drop
+    return tuple(dict.fromkeys((*DEFAULT_ENV_DROP, *extra)))
+
+
+def env_drop_prefix() -> str:
+    """``env -u NAME …`` (with a trailing space) for the front of an agent command.
+
+    Inside the window's ``exec env K=V …``, so the agent process starts
+    without them whatever tmux's global environment holds.
+    """
+    names = agent_env_drop()
+    if not names:
+        return ""
+    return "env " + " ".join(f"-u {shlex.quote(n)}" for n in names) + " "
 
 
 def start(

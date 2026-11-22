@@ -75,6 +75,7 @@ DEFAULT_COLUMNS: tuple[str, ...] = ("To Do", "In Progress", "Done")
 # passes this needs no quoting inside JQL.
 _PROJECT_RE = re.compile(r"^[A-Z][A-Z0-9]{1,9}$")
 _FLOW_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)([smhd])")
 _DURATION_UNITS = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
 
@@ -238,6 +239,9 @@ class FlowSettings:
     # A Claude Code MCP profile (a --mcp-config file) for every start= flow
     # that does not name its own. "" launches agents with their usual servers.
     mcp_config: str = ""
+    # Environment variables every agent launch unsets, on top of
+    # launcher.DEFAULT_ENV_DROP (the Jira/Atlassian/ntfy tokens).
+    env_drop: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -821,6 +825,7 @@ def _parse_flow_settings(raw: object, errors: list[str]) -> FlowSettings:
     known = {
         "tmux_session",
         "mcp_config",
+        "env_drop",
         "max_awaiting_human",
         *_FLOW_INT_FIELDS,
         *_FLOW_DURATION_FIELDS,
@@ -843,6 +848,15 @@ def _parse_flow_settings(raw: object, errors: list[str]) -> FlowSettings:
         mcp = _mcp_config_value(raw["mcp_config"], "[flows]", errors)
         if mcp is not None:
             values["mcp_config"] = mcp
+
+    if "env_drop" in raw:
+        names = raw["env_drop"]
+        if not isinstance(names, list) or not all(
+            isinstance(n, str) and _ENV_NAME_RE.fullmatch(n) for n in names
+        ):
+            errors.append("[flows] env_drop must be a list of environment variable names")
+        else:
+            values["env_drop"] = tuple(names)
 
     if "max_awaiting_human" in raw:
         limit = raw["max_awaiting_human"]

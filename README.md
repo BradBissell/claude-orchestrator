@@ -697,6 +697,12 @@ prompts, replies or transcript content — and the Jira client refuses to send
 credentials over plain `http://`. Full surface area in
 [`SECURITY.md`](SECURITY.md).
 
+Agents ephor launches do not inherit its tokens: every agent command runs
+under `env -u` for `EPHOR_JIRA_TOKEN`, `JIRA_API_TOKEN`,
+`ATLASSIAN_API_TOKEN`, `CONFLUENCE_API_TOKEN`, `EPHOR_NOTIFY_TOKEN` and
+`EPHOR_NOTIFY_URL`, plus anything `board.toml`'s `[flows] env_drop` adds
+(see [flows.md](docs/flows.md#flows)).
+
 ## Requirements
 
 - Linux (any modern distro; tested on Ubuntu 24.04)
