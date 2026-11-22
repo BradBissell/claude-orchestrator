@@ -23,7 +23,8 @@ per week, from the tape ephor already keeps:
   reason recorded), which leaves out PRs closed for spec and WIP reasons.
 * **Rework** — backward lane moves (Peer Review → In Progress, Done → …).
 * **Equivalent $ per Done ticket** — :mod:`ephor.audit`'s per-session cost,
-  summed per ticket. Still not a bill.
+  summed over the sessions that started in that Done's cycle. Still not a
+  bill.
 * **Review findings** — :mod:`ephor.review_findings`, per week and per
   reviewer.
 
