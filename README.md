@@ -378,6 +378,40 @@ notifications seem too loud or too quiet.
    not cost per session. `--sessions` for per-session detail, `--csv` to
    export, `--save` to snapshot so the numbers outlive the transcripts.
    Reads local disk only; `--judge` is opt-in and does make a model call.
+
+   **`ephor audit --weekly [--weeks N] [--json]`** is the factory view: one
+   column per ISO week (the current one starred), every figure a median and
+   p85 with its `n` beside it — small samples are the normal case, and a
+   mean would let one stuck ticket move the week by days:
+
+   | Row | From |
+   |---|---|
+   | Done tickets | moves into a done-category status the flows tick logged (tickets, not PRs) |
+   | lead time | first move into an in-progress status → Done, per Done ticket; a ticket that was already in progress when ephor first saw it has no observed start and is left out (the notes say how many) |
+   | human wait / Done | minutes the ticket's sessions sat in `WAITING_PERMISSION` / `WAITING_ANSWER`, plus the confirm latency of its flow runs |
+   | confirm latency | flow run created awaiting confirmation → approved or denied (an expiry is not an answer) |
+   | agent success | merged ÷ (merged + closed-unmerged) PRs, deduped across the dashboard's and the tick's lines |
+   | rework | backward lane moves (Review → In Progress, Done reopened), and how many Done tickets had one |
+   | equiv $ / Done | the audit's per-session equivalent cost summed per ticket — still not a bill |
+   | review findings | see below |
+
+   Below the table: cycle time per lane, closed PRs by reason, and review
+   findings per reviewer·model and per label. Record why a PR closed
+   unmerged with **`ephor work close-reason DR-123
+   wrong-approach|superseded|abandoned|design-rejected|exploration|agent-output
+   [--pr N]`**; anything not recorded counts as `unrecorded`. Waits are only
+   seen while the dashboard runs (it writes the session status lines), and
+   throughput and lead time need the flows tick — the report's notes say
+   when either is missing.
+
+   **Review findings.** The review skills append one JSON line per finding
+   (and per disposition: `fixed`, `dismissed`, `wrong`, `submitted`,
+   `edited`, `discarded`) to `$XDG_STATE_HOME/ephor/review-findings.ndjson`
+   (`EPHOR_REVIEW_FINDINGS` overrides the path; `ephor doctor` prints it).
+   ephor only reads it, skipping lines it cannot parse. Fixed and
+   dismissed+wrong are shares of the findings that were resolved —
+   dismissed+wrong is the precision proxy — and "submitted as-is" a share
+   of those that reached your pending review.
 7. **`ephor list`** — script-friendly one-line-per-session status, for
    tmux status-right widgets or shell scripts.
 8. **`ephor doctor`** — checks dependencies and, per agent, whether its

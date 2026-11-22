@@ -1,0 +1,668 @@
+"""The factory, measured a week at a time: throughput, flow, human load, yield, cost.
+
+:mod:`ephor.audit` answers *what did each session cost and did its PR ship*.
+That is the agent's view. The question that decides how many agents are worth
+running is a different one — *is the whole line delivering more, and what is
+it costing the one human it all queues on?* — and it is answered per ticket,
+per week, from the tape ephor already keeps:
+
+* **Done tickets per week** — tickets, not PRs: a PR is a means.
+* **Lead time** In Progress → Done, and **cycle time per lane** — from the
+  ``ticket_transitioned`` lines the flows tick writes.
+* **Human wait per Done ticket** — minutes its sessions spent in
+  ``WAITING_PERMISSION`` / ``WAITING_ANSWER`` (the dashboard's
+  ``status_changed`` lines) plus the confirm latency of its flow runs
+  (``flow_created`` awaiting → ``flow_approved`` / ``flow_cancelled``). This
+  is the factory's load on its constraint.
+* **Agent success** — merged ÷ (merged + closed-unmerged) PRs, with the close
+  reasons ``ephor work close-reason`` recorded ("unrecorded" otherwise).
+* **Rework** — backward lane moves (Peer Review → In Progress, Done → …).
+* **Equivalent $ per Done ticket** — :mod:`ephor.audit`'s per-session cost,
+  summed per ticket. Still not a bill.
+* **Review findings** — :mod:`ephor.review_findings`, per week and per
+  reviewer.
+
+Three rules this module keeps, because a weekly number is read once and
+trusted:
+
+**Medians and p85, never means.** One ticket that sat a fortnight in review
+moves a mean by days and a median by nothing. p85 is the "most tickets, not
+the outlier" ceiling a promise can be made against.
+
+**Every figure carries its n.** A solo developer's factory finishes tens of
+tickets a month. "p50 2d (n=3)" is honest; "p50 2d" from three tickets reads
+like a trend.
+
+**Unobserved is excluded, not zero.** A ticket that appeared on the board
+already in progress has no observed start, so it has no lead time — it is
+counted in the notes, not as a zero. Waits are only seen while the dashboard
+runs (it is the only writer of session status lines), and the report says so.
+"""
+
+from __future__ import annotations
+
+import itertools
+import math
+import re
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from typing import Any
+
+from ephor import eventlog, jira_api
+from ephor.board import BoardSettings
+from ephor.review_findings import Finding, FindingStats, by_label, by_reviewer, finding_time, stats
+
+# Why a PR closed without merging. Most closed agent PRs did not fail on the
+# agent's output: they were the wrong approach, superseded or abandoned —
+# spec and WIP problems — which is the distinction the breakdown exists for.
+CLOSE_REASONS = (
+    "wrong-approach",
+    "superseded",
+    "abandoned",
+    "design-rejected",
+    "exploration",
+    "agent-output",
+)
+UNRECORDED = "unrecorded"
+
+WAITING = frozenset({"WAITING_PERMISSION", "WAITING_ANSWER"})
+_IN_PROGRESS = "indeterminate"  # Jira's status-category key
+_DONE = "done"
+_NEW = "new"
+# "A → B" (status names may hold spaces); "→ B" for a ticket new to the board.
+_ARROW = re.compile(r"^\s*(.*?)\s*→\s*(.+?)\s*$")
+_PR_DETAIL = re.compile(r"^#(\d+):\s*(\S+)\s*→\s*(\S+)\s*$")
+
+
+def percentile(values: Sequence[float], p: float) -> float | None:
+    """Nearest-rank percentile (``p`` in (0, 1]), or None for no values.
+
+    Nearest-rank rather than interpolated: with n=3 an interpolated p85 is a
+    number no ticket ever had, and small n is the normal case here.
+    """
+    if not values:
+        return None
+    ordered = sorted(values)
+    rank = max(1, math.ceil(p * len(ordered)))
+    return ordered[rank - 1]
+
+
+def spread(values: Sequence[float]) -> dict[str, Any]:
+    """``{"n", "p50", "p85"}`` for ``values``."""
+    return {"n": len(values), "p50": percentile(values, 0.5), "p85": percentile(values, 0.85)}
+
+
+def _parse(raw: str) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat((raw or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else None
+
+
+def week_of(moment: datetime) -> str:
+    """The ISO week ``moment`` falls in, in local time: ``2026-W47``."""
+    year, week, _ = moment.astimezone().isocalendar()
+    return f"{year}-W{week:02d}"
+
+
+def week_starts(now: datetime, weeks: int) -> list[date]:
+    """The Mondays of the last ``weeks`` ISO weeks, oldest first, ending with ``now``'s."""
+    local = now.astimezone()
+    monday = local.date() - timedelta(days=local.weekday())
+    return [monday - timedelta(weeks=back) for back in range(weeks - 1, -1, -1)]
+
+
+# --- the tape, folded ------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Move:
+    """One logged status transition, with its category and lane resolved."""
+
+    ticket: str
+    at: datetime
+    from_status: str
+    to_status: str
+    from_category: str
+    to_category: str
+    from_lane: str
+    to_lane: str
+    from_index: int
+    to_index: int
+    appeared: bool
+
+    @property
+    def backward(self) -> bool:
+        """A move to an earlier lane: rework (review bounced it, Done reopened)."""
+        return not self.appeared and self.from_index >= 0 and 0 <= self.to_index < self.from_index
+
+
+def _category(status: str, logged: str, board: BoardSettings | None) -> str:
+    """The status category: as logged, else inferred from the board's lanes, else by name.
+
+    Lines written before categories were logged carry none. The current
+    board is the best guess for them — first lane new, last lane done — and
+    without a board, ``EPHOR_JIRA_DONE_STATUSES``' names.
+    """
+    if logged:
+        return logged.lower()
+    if not status:
+        return ""
+    if board is not None and board.columns:
+        lane = board.column_for(status)
+        names = [c.name for c in board.columns]
+        if lane == names[-1]:
+            return _DONE
+        if lane == names[0]:
+            return _NEW
+        if lane in names:
+            return _IN_PROGRESS
+        return ""
+    return _DONE if status.strip().lower() in jira_api.done_statuses() else ""
+
+
+def _lane(status: str, logged: object, board: BoardSettings | None) -> tuple[str, int]:
+    names = [c.name for c in board.columns] if board is not None else []
+    if isinstance(logged, str) and logged:
+        lane = logged
+    elif board is not None and status:
+        lane = board.column_for(status)
+    else:
+        lane = status
+    return lane, (names.index(lane) if lane in names else -1)
+
+
+def moves(events: Iterable[eventlog.Event], board: BoardSettings | None = None) -> list[Move]:
+    """Every ``ticket_transitioned`` line as a :class:`Move`, oldest first."""
+    found: list[Move] = []
+    for event in events:
+        if event.kind is not eventlog.EventKind.TICKET_TRANSITIONED or not event.ticket:
+            continue
+        when = _parse(event.at)
+        if when is None:
+            continue
+        extra = event.extra or {}
+        appeared = bool(extra.get("appeared"))
+        frm = str(extra.get("from_status") or "")
+        to = str(extra.get("to_status") or "")
+        if not to:
+            match = _ARROW.match(event.detail.replace("(new on board)", ""))
+            if match is None:
+                continue
+            frm, to = match.group(1), match.group(2)
+        if "appeared" not in extra:
+            appeared = not frm
+        from_lane, from_index = _lane(frm, extra.get("from_lane"), board) if frm else ("", -1)
+        to_lane, to_index = _lane(to, extra.get("to_lane"), board)
+        # A logged position beats a recomputed one: it is the board of the time.
+        logged_from, logged_to = extra.get("from_lane_index"), extra.get("to_lane_index")
+        if isinstance(logged_from, int) and not isinstance(logged_from, bool):
+            from_index = logged_from
+        if isinstance(logged_to, int) and not isinstance(logged_to, bool):
+            to_index = logged_to
+        found.append(
+            Move(
+                ticket=event.ticket.upper(),
+                at=when,
+                from_status=frm,
+                to_status=to,
+                from_category=_category(frm, str(extra.get("from_category") or ""), board),
+                to_category=_category(to, str(extra.get("to_category") or ""), board),
+                from_lane=from_lane,
+                to_lane=to_lane,
+                from_index=from_index,
+                to_index=to_index,
+                appeared=appeared,
+            )
+        )
+    found.sort(key=lambda m: m.at)
+    return found
+
+
+@dataclass(frozen=True)
+class Completion:
+    """A ticket reaching Done, and what its cycle up to then looked like."""
+
+    ticket: str
+    done_at: datetime
+    started_at: datetime | None  # None: the start of this cycle was never observed
+    backward_moves: int
+
+
+def completions(all_moves: Sequence[Move]) -> list[Completion]:
+    """One per observed move into a done-category status from outside one.
+
+    The cycle is everything since the ticket's previous completion; its
+    start is the first observed move into an in-progress status in it. A
+    ticket that appeared on the board already in progress, or skipped
+    straight to done, has no observed start.
+    """
+    by_ticket: dict[str, list[Move]] = {}
+    for move in all_moves:
+        by_ticket.setdefault(move.ticket, []).append(move)
+    done: list[Completion] = []
+    for ticket, history in by_ticket.items():
+        cycle: list[Move] = []
+        for move in history:
+            finishing = (
+                move.to_category == _DONE and move.from_category != _DONE and not move.appeared
+            )
+            if not finishing:
+                cycle.append(move)
+                continue
+            start: datetime | None = None
+            for earlier in cycle:
+                if earlier.appeared and earlier.to_category == _IN_PROGRESS:
+                    break  # already under way when it came into view
+                if (
+                    not earlier.appeared
+                    and earlier.to_category == _IN_PROGRESS
+                    and earlier.from_category != _IN_PROGRESS
+                ):
+                    start = earlier.at
+                    break
+            done.append(
+                Completion(
+                    ticket=ticket,
+                    done_at=move.at,
+                    started_at=start,
+                    backward_moves=sum(1 for m in cycle if m.backward),
+                )
+            )
+            cycle = []
+    done.sort(key=lambda c: c.done_at)
+    return done
+
+
+def lane_visits(all_moves: Sequence[Move]) -> list[tuple[str, datetime, float]]:
+    """``(lane, left_at, seconds)`` for every lane visit whose entry *and* exit were seen."""
+    by_ticket: dict[str, list[Move]] = {}
+    for move in all_moves:
+        by_ticket.setdefault(move.ticket, []).append(move)
+    visits: list[tuple[str, datetime, float]] = []
+    for history in by_ticket.values():
+        for entered, left in itertools.pairwise(history):
+            if entered.appeared or not entered.to_lane:
+                continue
+            visits.append((entered.to_lane, left.at, (left.at - entered.at).total_seconds()))
+    return visits
+
+
+@dataclass(frozen=True)
+class Interval:
+    """A span a human was being waited on, attributed to a ticket."""
+
+    ticket: str
+    start: datetime
+    end: datetime
+    kind: str  # WAITING_PERMISSION | WAITING_ANSWER | confirm
+
+    @property
+    def seconds(self) -> float:
+        return max(0.0, (self.end - self.start).total_seconds())
+
+
+def session_tickets(
+    events: Iterable[eventlog.Event], work: Mapping[str, Iterable[str]] | None = None
+) -> dict[str, str]:
+    """session id -> ticket, from the log (its latest non-empty ticket) and the work records."""
+    found: dict[str, str] = {}
+    for ticket, sessions in (work or {}).items():
+        for sid in sessions:
+            found.setdefault(sid, ticket.upper())
+    for event in events:
+        if event.session_id and event.ticket:
+            found[event.session_id] = event.ticket.upper()
+    return found
+
+
+def session_waits(
+    events: Iterable[eventlog.Event], tickets: Mapping[str, str], now: datetime
+) -> list[Interval]:
+    """Every WAITING_* spell of a ticket-bound session, from the dashboard's status lines.
+
+    A session first seen already waiting is known to have been waiting
+    since at least that sighting (its ``A → B`` line names A). A spell still
+    open is cut at ``now``; one that ended with the session ends there.
+    """
+    state: dict[str, tuple[str, datetime]] = {}
+    spells: list[Interval] = []
+
+    def close(sid: str, status: str, since: datetime, at: datetime) -> None:
+        ticket = tickets.get(sid, "")
+        if status in WAITING and ticket:
+            spells.append(Interval(ticket=ticket, start=since, end=at, kind=status))
+
+    for event in events:
+        sid = event.session_id
+        when = _parse(event.at)
+        if not sid or when is None:
+            continue
+        if event.kind is eventlog.EventKind.SESSION_STARTED:
+            state.setdefault(sid, ("", when))
+        elif event.kind is eventlog.EventKind.STATUS_CHANGED:
+            match = _ARROW.match(event.detail)
+            if match is None:
+                continue
+            before, after = match.group(1), match.group(2)
+            status, since = state.get(sid, (before, when))
+            close(sid, status or before, since, when)
+            state[sid] = (after, when)
+        elif event.kind is eventlog.EventKind.SESSION_ENDED and sid in state:
+            status, since = state.pop(sid)
+            close(sid, status, since, when)
+    for sid, (status, since) in state.items():
+        close(sid, status, since, max(now, since))
+    return spells
+
+
+def confirm_waits(events: Iterable[eventlog.Event]) -> list[Interval]:
+    """Each flow run's time awaiting confirmation, up to the approval or denial.
+
+    An expiry is not a latency — nobody answered — so a run that expired
+    while waiting contributes nothing. A run re-armed by ``ephor flows
+    retry`` waits again, and that second wait counts too.
+    """
+    asked: dict[str, tuple[str, datetime]] = {}
+    spans: list[Interval] = []
+    for event in events:
+        extra = event.extra or {}
+        run_id = str(extra.get("run_id") or "")
+        when = _parse(event.at)
+        if not run_id or when is None:
+            continue
+        if (
+            event.kind is eventlog.EventKind.FLOW_CREATED
+            and extra.get("state") == "awaiting_confirm"
+        ) or event.kind is eventlog.EventKind.FLOW_REARMED:
+            asked[run_id] = (event.ticket.upper(), when)
+        elif event.kind in (eventlog.EventKind.FLOW_APPROVED, eventlog.EventKind.FLOW_CANCELLED):
+            pending = asked.pop(run_id, None)
+            if pending is not None:
+                spans.append(
+                    Interval(ticket=pending[0], start=pending[1], end=when, kind="confirm")
+                )
+        elif event.kind is eventlog.EventKind.FLOW_EXPIRED:
+            asked.pop(run_id, None)
+    return spans
+
+
+@dataclass(frozen=True)
+class PrOutcome:
+    ticket: str
+    number: int
+    state: str  # MERGED | CLOSED
+    at: datetime
+    reason: str = ""  # for CLOSED: the recorded close reason, or UNRECORDED
+
+
+def pr_outcomes(events: Sequence[eventlog.Event], tickets: Mapping[str, str]) -> list[PrOutcome]:
+    """The latest terminal state of each PR, from the dashboard's and the tick's lines.
+
+    Both writers may log the same merge; keyed on (ticket, number) the
+    latest line wins, so a PR closed and later reopened and merged is one
+    merge. Close reasons come from ``close_reason`` lines: the latest naming
+    the PR, else the latest naming the ticket.
+    """
+    latest: dict[tuple[str, int], PrOutcome] = {}
+    reasons: dict[tuple[str, int], str] = {}
+    for event in events:
+        when = _parse(event.at)
+        if when is None:
+            continue
+        if event.kind is eventlog.EventKind.CLOSE_REASON and event.ticket:
+            extra = event.extra or {}
+            pr = extra.get("pr")
+            number = pr if isinstance(pr, int) and not isinstance(pr, bool) else 0
+            reasons[(event.ticket.upper(), number)] = str(extra.get("reason") or UNRECORDED)
+            continue
+        if event.kind is not eventlog.EventKind.PR_STATE_CHANGED:
+            continue
+        match = _PR_DETAIL.match(event.detail)
+        if match is None:
+            continue
+        state = match.group(3).upper()
+        if state not in ("MERGED", "CLOSED"):
+            # Reopened: no longer an outcome.
+            ticket = (event.ticket or tickets.get(event.session_id, "")).upper()
+            latest.pop((ticket, int(match.group(1))), None)
+            continue
+        ticket = (event.ticket or tickets.get(event.session_id, "")).upper()
+        number = int(match.group(1))
+        latest[(ticket, number)] = PrOutcome(ticket=ticket, number=number, state=state, at=when)
+    found: list[PrOutcome] = []
+    for (ticket, number), outcome in latest.items():
+        if outcome.state == "CLOSED":
+            reason = reasons.get((ticket, number)) or reasons.get((ticket, 0)) or UNRECORDED
+            outcome = PrOutcome(ticket, number, outcome.state, outcome.at, reason)
+        found.append(outcome)
+    found.sort(key=lambda o: o.at)
+    return found
+
+
+# --- the report ------------------------------------------------------------------
+
+
+@dataclass
+class Week:
+    """One ISO week's figures. Lists hold one value per ticket (or visit, or run)."""
+
+    label: str
+    start: date
+    partial: bool = False
+    done: list[str] = field(default_factory=list)
+    lead_sec: list[float] = field(default_factory=list)
+    no_start: int = 0
+    human_wait_min: list[float] = field(default_factory=list)
+    confirm_sec: list[float] = field(default_factory=list)
+    merged: int = 0
+    closed: int = 0
+    backward_moves: int = 0
+    rework_tickets: set[str] = field(default_factory=set)
+    done_with_rework: int = 0
+    cost_per_done: list[float] = field(default_factory=list)
+    findings: FindingStats = field(default_factory=FindingStats)
+
+    @property
+    def success_rate(self) -> float | None:
+        total = self.merged + self.closed
+        return self.merged / total if total else None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "week": self.label,
+            "start": self.start.isoformat(),
+            "partial": self.partial,
+            "done": {"n": len(self.done), "tickets": sorted(self.done)},
+            "lead_time_sec": {**spread(self.lead_sec), "no_observed_start": self.no_start},
+            "human_wait_min_per_done": spread(self.human_wait_min),
+            "confirm_latency_sec": spread(self.confirm_sec),
+            "agent_success": {
+                "merged": self.merged,
+                "closed_unmerged": self.closed,
+                "n": self.merged + self.closed,
+                "rate": self.success_rate,
+            },
+            "rework": {
+                "backward_moves": self.backward_moves,
+                "tickets": len(self.rework_tickets),
+                "done_with_rework": self.done_with_rework,
+                "done_n": len(self.done),
+            },
+            "equiv_cost_usd_per_done": spread(self.cost_per_done),
+            "review_findings": self.findings.to_dict(),
+        }
+
+
+@dataclass
+class Report:
+    weeks: list[Week]
+    total: Week
+    lanes: dict[str, list[float]]
+    close_reasons: dict[str, int]
+    reviewers: dict[str, FindingStats]
+    labels: dict[str, FindingStats]
+    notes: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "weeks": [w.to_dict() for w in self.weeks],
+            "total": self.total.to_dict(),
+            "cycle_time_sec_by_lane": {lane: spread(v) for lane, v in self.lanes.items()},
+            "close_reasons": dict(self.close_reasons),
+            "review_findings": {
+                "by_reviewer": {k: v.to_dict() for k, v in self.reviewers.items()},
+                "by_label": {k: v.to_dict() for k, v in self.labels.items()},
+            },
+            "notes": list(self.notes),
+            "cost_note": "equivalent API cost at list price — not a bill",
+        }
+
+
+def compute(
+    events: Sequence[eventlog.Event],
+    *,
+    now: datetime,
+    weeks: int = 4,
+    board: BoardSettings | None = None,
+    work_sessions: Mapping[str, Iterable[str]] | None = None,
+    cost_by_ticket: Mapping[str, float] | None = None,
+    findings: Iterable[Finding] = (),
+) -> Report:
+    """Fold the tape (and the cost and findings joined to it) into ``weeks`` ISO weeks.
+
+    Pure: everything it reads is passed in, so ``ephor audit --weekly`` and
+    the tests differ only in where the inputs came from. ``cost_by_ticket``
+    None means "not computed"; a ticket missing from it has no cost data and
+    is left out of the $ figures rather than counted as free.
+    """
+    weeks = max(1, weeks)
+    starts = week_starts(now, weeks)
+    table = [
+        Week(label=week_of(datetime.combine(s, datetime.min.time()).astimezone()), start=s)
+        for s in starts
+    ]
+    table[-1].partial = True
+    by_label_ = {w.label: w for w in table}
+    total = Week(label="total", start=starts[0])
+    window_start = datetime.combine(starts[0], datetime.min.time()).astimezone()
+
+    def bucket(moment: datetime) -> Week | None:
+        if moment < window_start or moment > now:
+            return None
+        return by_label_.get(week_of(moment))
+
+    all_moves = moves(events, board)
+    tickets = session_tickets(events, work_sessions)
+    waits = session_waits(events, tickets, now) + confirm_waits(events)
+    notes: list[str] = []
+
+    for done in completions(all_moves):
+        week = bucket(done.done_at)
+        if week is None:
+            continue
+        # Waits in this cycle: from its observed start, or from any time
+        # before it finished when the start was never seen.
+        floor = done.started_at or datetime.min.replace(tzinfo=done.done_at.tzinfo)
+        waited = 0.0
+        for wait in waits:
+            if wait.ticket != done.ticket:
+                continue
+            start, end = max(wait.start, floor), min(wait.end, done.done_at)
+            if end > start:
+                waited += (end - start).total_seconds()
+        for target in (week, total):
+            target.done.append(done.ticket)
+            target.human_wait_min.append(waited / 60.0)
+            if done.started_at is not None:
+                target.lead_sec.append((done.done_at - done.started_at).total_seconds())
+            else:
+                target.no_start += 1
+            if done.backward_moves:
+                target.done_with_rework += 1
+            if cost_by_ticket is not None and done.ticket in cost_by_ticket:
+                target.cost_per_done.append(cost_by_ticket[done.ticket])
+
+    for move in all_moves:
+        week = bucket(move.at)
+        if week is None or not move.backward:
+            continue
+        for target in (week, total):
+            target.backward_moves += 1
+            target.rework_tickets.add(move.ticket)
+
+    for wait in waits:
+        if wait.kind != "confirm":
+            continue
+        week = bucket(wait.end)
+        if week is not None:
+            week.confirm_sec.append(wait.seconds)
+            total.confirm_sec.append(wait.seconds)
+
+    close_reasons: dict[str, int] = {}
+    for outcome in pr_outcomes(events, tickets):
+        week = bucket(outcome.at)
+        if week is None:
+            continue
+        for target in (week, total):
+            if outcome.state == "MERGED":
+                target.merged += 1
+            else:
+                target.closed += 1
+        if outcome.state == "CLOSED":
+            close_reasons[outcome.reason] = close_reasons.get(outcome.reason, 0) + 1
+
+    lanes: dict[str, list[float]] = {}
+    for lane, left_at, seconds in lane_visits(all_moves):
+        if bucket(left_at) is not None:
+            lanes.setdefault(lane, []).append(seconds)
+    if board is not None:
+        order = {c.name: i for i, c in enumerate(board.columns)}
+        lanes = dict(sorted(lanes.items(), key=lambda kv: (order.get(kv[0], len(order)), kv[0])))
+
+    in_window: list[Finding] = []
+    per_week: dict[str, list[Finding]] = {}
+    undated = 0
+    for finding in findings:
+        when = finding_time(finding)
+        if when is None:
+            undated += 1
+            continue
+        week = bucket(when)
+        if week is None:
+            continue
+        in_window.append(finding)
+        per_week.setdefault(week.label, []).append(finding)
+    for week in table:
+        week.findings = stats(per_week.get(week.label, []))
+    total.findings = stats(in_window)
+
+    if total.no_start:
+        notes.append(
+            f"{total.no_start} Done ticket(s) have no observed start (already in progress "
+            "when first seen, or never in progress): no lead time for them"
+        )
+    if not all_moves:
+        notes.append(
+            "no ticket_transitioned lines: throughput, lead time and rework need the flows "
+            "tick (board.toml + Jira) to have been running"
+        )
+    notes.append(
+        "human wait counts WAITING_* time only while the dashboard was running (it is the "
+        "one writer of session status lines), plus flow confirm latency"
+    )
+    if cost_by_ticket is None:
+        notes.append("cost not computed")
+    if undated:
+        notes.append(f"{undated} review finding(s) with an unreadable ts were left out")
+    return Report(
+        weeks=table,
+        total=total,
+        lanes=lanes,
+        close_reasons=dict(sorted(close_reasons.items(), key=lambda kv: (-kv[1], kv[0]))),
+        reviewers=by_reviewer(in_window),
+        labels=by_label(in_window),
+        notes=notes,
+    )

@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -26,7 +26,20 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from rich.table import Table
 
     from ephor.audit import SessionAudit, Summary
+    from ephor.review_findings import FindingStats
     from ephor.state.models import AgentState
+    from ephor.weekly import Report as WeeklyReport
+
+# `ephor work close-reason` choices; ephor.weekly.CLOSE_REASONS, spelled out
+# here so building the parser does not import the metrics module.
+_CLOSE_REASONS = (
+    "wrong-approach",
+    "superseded",
+    "abandoned",
+    "design-rejected",
+    "exploration",
+    "agent-output",
+)
 
 # --provider choices: each supported agent, plus "all" for bulk operations.
 _PROVIDER_CHOICES = (*PROVIDER_ORDER, "all")
@@ -142,10 +155,30 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Ask a model whether merged work met its ticket (spends money; merged PRs only)",
     )
+    audit_p.add_argument(
+        "--weekly",
+        action="store_true",
+        help="Factory metrics per ISO week: Done tickets, lead/cycle time, human wait, "
+        "agent success, rework, $ per Done ticket, review findings",
+    )
+    audit_p.add_argument(
+        "--weeks", type=int, default=4, help="With --weekly: how many weeks (default: 4)"
+    )
+    audit_p.add_argument("--json", action="store_true", help="With --weekly: emit JSON")
 
     work_p = subparsers.add_parser("work", help="List work items — ticket, PR, CI, Jira status")
     work_p.add_argument(
         "--prune", action="store_true", help="Drop records untouched for 30 days and exit"
+    )
+    work_sub = work_p.add_subparsers(dest="work_command", metavar="<command>")
+    reason_p = work_sub.add_parser(
+        "close-reason",
+        help="Record why a ticket's PR was closed without merging (for `ephor audit --weekly`)",
+    )
+    reason_p.add_argument("ticket", help="Jira key, e.g. DR-123")
+    reason_p.add_argument("reason", choices=_CLOSE_REASONS, help="Why it closed")
+    reason_p.add_argument(
+        "--pr", type=int, default=0, help="The PR it applies to (default: the ticket's PRs)"
     )
 
     title_p = subparsers.add_parser(
@@ -308,7 +341,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             limit=args.limit,
         )
     if args.command == "work":
+        if getattr(args, "work_command", None) == "close-reason":
+            return _cmd_close_reason(args.ticket, args.reason, pr=args.pr)
         return _cmd_work(prune=bool(args.prune))
+    if args.command == "audit" and args.weekly:
+        return _cmd_audit_weekly(weeks=args.weeks, as_json=bool(args.json))
     if args.command == "audit":
         return _cmd_audit(
             ticket=args.ticket,
@@ -1392,6 +1429,192 @@ def _print_audit_summary(
             f"[yellow]note[/yellow] tokens counted but not priced for: "
             f"{', '.join(summary.unpriced_models)}"
         )
+
+
+def _cmd_close_reason(ticket: str, reason: str, *, pr: int = 0) -> int:
+    """Record why a ticket's PR closed unmerged: one ``close_reason`` line in the event log.
+
+    The log rather than the work record, because the weekly report reads
+    months of history and work records are pruned after thirty days. The
+    latest line for a (ticket, PR) wins, so a wrong answer is corrected by
+    recording the right one.
+    """
+    from ephor import eventlog, launcher
+
+    key = launcher.normalize_ticket(ticket)
+    if key is None:
+        print(f"ephor: {ticket!r} is not a ticket key (expected e.g. DR-123)", file=sys.stderr)
+        return 2
+    if pr < 0:
+        print("ephor: --pr must be a PR number", file=sys.stderr)
+        return 2
+    target = f"PR #{pr}" if pr else "its PRs"
+    if not eventlog.append(
+        eventlog.EventKind.CLOSE_REASON,
+        ticket=key,
+        detail=f"{target} closed: {reason}",
+        reason=reason,
+        pr=pr,
+    ):
+        print(f"ephor: could not write {eventlog.log_path()}", file=sys.stderr)
+        return 1
+    print(f"ephor: recorded close reason for {key} {target}: {reason}")
+    return 0
+
+
+def _cmd_audit_weekly(*, weeks: int, as_json: bool) -> int:
+    """Factory metrics per ISO week, from the event log, the audit's cost and review findings."""
+    import json as _json
+    from collections import defaultdict
+
+    from ephor import audit as auditing
+    from ephor import board, eventlog, review_findings, weekly, work_items
+
+    if weeks < 1:
+        print("ephor: --weeks must be at least 1", file=sys.stderr)
+        return 2
+    now = datetime.now(UTC)
+    config = board.load()
+    settings = config.board if config is not None and config.lanes_ok else None
+    work = {key: item.session_ids for key, item in work_items.load_all().items()}
+    # A ticket finished this week may have been started weeks before it:
+    # look back a month past the window for the sessions that did the work.
+    costs: dict[str, float] = defaultdict(float)
+    unpriced: set[str] = set()
+    for item in auditing.collect(since_sec=(weeks * 7 + 30) * 86400.0):
+        if item.ticket:
+            costs[item.ticket.upper()] += item.equiv_cost_usd
+            unpriced.update(item.unpriced_models)
+    report = weekly.compute(
+        eventlog.read(),
+        now=now,
+        weeks=weeks,
+        board=settings,
+        work_sessions=work,
+        cost_by_ticket=dict(costs),
+        findings=review_findings.read().findings,
+    )
+    if unpriced:
+        report.notes.append(f"tokens counted but not priced for: {', '.join(sorted(unpriced))}")
+    if as_json:
+        print(_json.dumps(report.to_dict(), indent=1, sort_keys=True, default=str))
+        return 0
+    _print_weekly(report)
+    return 0
+
+
+def _fmt_span(seconds: float | None) -> str:
+    """Like :func:`_fmt_dur`, but in days once a span passes two of them."""
+    if seconds is not None and seconds >= 2 * 86400:
+        return f"{seconds / 86400:.1f}d"
+    return _fmt_dur(seconds)
+
+
+def _fmt_spread(values: list[float], fmt: Callable[[float | None], str]) -> str:
+    """``p50 / p85 (n=N)``, or ``— (n=0)``: the n goes with every figure."""
+    from ephor.weekly import percentile
+
+    if not values:
+        return "[dim]— (n=0)[/dim]"
+    return (
+        f"{fmt(percentile(values, 0.5))} / {fmt(percentile(values, 0.85))} "
+        f"[dim](n={len(values)})[/dim]"
+    )
+
+
+def _fmt_rate(rate: float | None, numerator: int, n: int) -> str:
+    if rate is None:
+        return "[dim]— (n=0)[/dim]"
+    return f"{rate * 100:.0f}% [dim]({numerator}/{n})[/dim]"
+
+
+def _fmt_findings(item: FindingStats) -> str:
+    if not item.findings:
+        return "[dim]—[/dim]"
+    fixed = f"{item.fixed_rate * 100:.0f}%" if item.fixed_rate is not None else "—"
+    rejected = f"{item.rejected_rate * 100:.0f}%" if item.rejected_rate is not None else "—"
+    return f"{item.findings} · fixed {fixed} · dism+wrong {rejected} [dim](n={item.resolved})[/dim]"
+
+
+def _print_weekly(report: WeeklyReport) -> None:
+    from rich.console import Console
+    from rich.table import Table
+
+    console = Console(highlight=False)
+    table = Table(show_header=True, header_style="bold", box=None, pad_edge=False)
+    table.add_column("per ISO week", style="dim", no_wrap=True)
+    columns = [*report.weeks, report.total]
+    for week in columns:
+        title = week.label + ("*" if week.partial else "")
+        # Folded, not ellipsized: four weeks and a total outgrow 80 columns,
+        # and a figure cut to "3.0d / 4…" is worse than one on two lines.
+        table.add_column(title, overflow="fold")
+
+    def money(value: float | None) -> str:
+        return "—" if value is None else f"${value:,.2f}"
+
+    rows: list[tuple[str, list[str]]] = [
+        ("Done tickets", [str(len(w.done)) for w in columns]),
+        ("lead time p50/p85", [_fmt_spread(w.lead_sec, _fmt_span) for w in columns]),
+        (
+            "human wait / Done",
+            [_fmt_spread([m * 60 for m in w.human_wait_min], _fmt_span) for w in columns],
+        ),
+        ("confirm latency", [_fmt_spread(w.confirm_sec, _fmt_span) for w in columns]),
+        (
+            "agent success",
+            [_fmt_rate(w.success_rate, w.merged, w.merged + w.closed) for w in columns],
+        ),
+        (
+            "rework",
+            [
+                f"{w.backward_moves} back · {w.done_with_rework}/{len(w.done)} Done"
+                if w.backward_moves or w.done
+                else "[dim]—[/dim]"
+                for w in columns
+            ],
+        ),
+        ("equiv $ / Done", [_fmt_spread(w.cost_per_done, money) for w in columns]),
+        ("review findings", [_fmt_findings(w.findings) for w in columns]),
+    ]
+    for label, cells in rows:
+        table.add_row(label, *cells)
+    console.print("[bold]factory[/bold] [dim](* = week in progress)[/dim]")
+    console.print(table)
+
+    if report.lanes:
+        console.print()
+        console.print(
+            "[bold]cycle time by lane[/bold] [dim]p50 / p85, visits that left a lane[/dim]"
+        )
+        for lane, values in report.lanes.items():
+            console.print(f"  {lane:<16} {_fmt_spread(values, _fmt_span)}")
+    if report.close_reasons:
+        console.print()
+        console.print("[bold]closed without merging[/bold] [dim]`ephor work close-reason`[/dim]")
+        for reason, count in report.close_reasons.items():
+            console.print(f"  {reason:<16} {count}")
+    for title, groups in (("by reviewer", report.reviewers), ("by label", report.labels)):
+        if not groups:
+            continue
+        console.print()
+        console.print(f"[bold]review findings {title}[/bold]")
+        grid = Table(show_header=True, header_style="bold", box=None, pad_edge=False)
+        for column in ("", "findings", "fixed", "dismissed+wrong", "submitted as-is"):
+            grid.add_column(column, no_wrap=True)
+        for name, item in groups.items():
+            grid.add_row(
+                f"  {name}",
+                f"{item.findings} [dim]({item.blocking} blocking)[/dim]",
+                _fmt_rate(item.fixed_rate, item.fixed, item.resolved),
+                _fmt_rate(item.rejected_rate, item.dismissed + item.wrong, item.resolved),
+                _fmt_rate(item.submitted_unchanged_rate, item.submitted, item.gated),
+            )
+        console.print(grid)
+    console.print()
+    console.print("[dim]$ is equivalent API cost at list price — not a bill.[/dim]")
+    for note in report.notes:
+        console.print(f"[yellow]note[/yellow] {note}")
 
 
 def _cmd_work(*, prune: bool) -> int:

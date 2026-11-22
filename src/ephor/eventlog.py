@@ -82,6 +82,10 @@ class EventKind(StrEnum):
     FLOW_EXPIRED = "flow_expired"
     FLOW_STUCK = "flow_stuck"
     FLOW_REARMED = "flow_rearmed"
+    # `ephor work close-reason`: why a ticket's PR was closed without merging
+    # (extra: reason, pr — 0 when it names the ticket's PRs in general). The
+    # latest line for a (ticket, PR) wins; `ephor audit --weekly` reads it.
+    CLOSE_REASON = "close_reason"
 
 
 @dataclass(frozen=True)

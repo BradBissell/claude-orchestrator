@@ -1,0 +1,332 @@
+"""`ephor audit --weekly`: factory metrics folded out of the event log."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+from ephor import board, eventlog, weekly
+from ephor.cli import main
+from ephor.eventlog import Event, EventKind
+from ephor.review_findings import Finding
+
+NOW = datetime(2026, 11, 19, 12, 0, tzinfo=UTC)  # Thursday of 2026-W47
+
+BOARD = board.parse(
+    {
+        "board": {
+            "projects": ["DR"],
+            "columns": [
+                "To Do",
+                "In Progress",
+                {"name": "Review", "statuses": ["Peer Review"]},
+                "Done",
+            ],
+        }
+    }
+).board
+
+_CATEGORY = {"To Do": "new", "In Progress": "indeterminate", "Peer Review": "indeterminate"}
+_LANE = {"To Do": "To Do", "In Progress": "In Progress", "Peer Review": "Review", "Done": "Done"}
+_INDEX = {"To Do": 0, "In Progress": 1, "Peer Review": 2, "Done": 3}
+
+
+@pytest.fixture(autouse=True)
+def _utc(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Weeks are local-time ISO weeks; pin local time so the buckets are the test's."""
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def _at(day: int, hour: int = 12, minute: int = 0) -> str:
+    return datetime(2026, 11, day, hour, minute, tzinfo=UTC).isoformat()
+
+
+def _move(ticket: str, at: str, frm: str, to: str) -> Event:
+    extra: dict[str, Any] = {
+        "from_status": frm,
+        "to_status": to,
+        "appeared": not frm,
+        "from_category": _CATEGORY.get(frm, "done" if frm == "Done" else ""),
+        "to_category": _CATEGORY.get(to, "done"),
+        "from_lane": _LANE.get(frm, ""),
+        "to_lane": _LANE[to],
+        "from_lane_index": _INDEX.get(frm, -1),
+        "to_lane_index": _INDEX[to],
+    }
+    return Event(EventKind.TICKET_TRANSITIONED, at, ticket=ticket, extra=extra)
+
+
+def _status(sid: str, at: str, frm: str, to: str, ticket: str = "DR-1") -> Event:
+    return Event(
+        EventKind.STATUS_CHANGED, at, session_id=sid, ticket=ticket, detail=f"{frm} → {to}"
+    )
+
+
+def _events() -> list[Event]:
+    return [
+        # Out of the window entirely.
+        _move("DR-9", "2026-10-01T12:00:00+00:00", "In Progress", "Done"),
+        # DR-1: a full cycle in W46, with one review bounce.
+        _move("DR-1", _at(9, 10), "", "To Do"),
+        _move("DR-1", _at(10, 12), "To Do", "In Progress"),
+        Event(EventKind.SESSION_STARTED, _at(10, 12, 5), session_id="s1", ticket="DR-1"),
+        _status("s1", _at(10, 13), "WORKING", "WAITING_PERMISSION"),
+        _status("s1", _at(10, 13, 10), "WAITING_PERMISSION", "WORKING"),
+        _move("DR-1", _at(11, 12), "In Progress", "Peer Review"),
+        Event(
+            EventKind.FLOW_CREATED,
+            _at(11, 12, 1),
+            ticket="DR-1",
+            extra={"run_id": "DR-1.review.10-1", "state": "awaiting_confirm"},
+        ),
+        Event(
+            EventKind.FLOW_APPROVED,
+            _at(11, 12, 21),
+            ticket="DR-1",
+            extra={"run_id": "DR-1.review.10-1", "state": "claimed"},
+        ),
+        _move("DR-1", _at(11, 18), "Peer Review", "In Progress"),
+        _status("s1", _at(12, 9), "WORKING", "WAITING_ANSWER"),
+        Event(EventKind.SESSION_ENDED, _at(12, 9, 30), session_id="s1"),
+        _move("DR-1", _at(12, 12), "In Progress", "Peer Review"),
+        # The same merge, seen by the dashboard and by the tick.
+        Event(
+            EventKind.PR_STATE_CHANGED, _at(13, 11), session_id="s1", detail="#12: OPEN → MERGED"
+        ),
+        Event(
+            EventKind.PR_STATE_CHANGED,
+            _at(13, 11, 1),
+            ticket="DR-1",
+            detail="#12: OPEN → MERGED",
+            extra={"source": "flows"},
+        ),
+        _move("DR-1", _at(13, 12), "Peer Review", "Done"),
+        # DR-2: already in progress when it came into view; done in W47.
+        _move("DR-2", _at(16, 9), "", "In Progress"),
+        Event(
+            EventKind.PR_STATE_CHANGED, _at(17, 10), session_id="s2", detail="#20: OPEN → CLOSED"
+        ),
+        Event(
+            EventKind.CLOSE_REASON,
+            _at(17, 11),
+            ticket="DR-2",
+            extra={"reason": "abandoned", "pr": 0},
+        ),
+        Event(
+            EventKind.CLOSE_REASON,
+            _at(17, 12),
+            ticket="DR-2",
+            extra={"reason": "superseded", "pr": 20},
+        ),
+        _move("DR-2", _at(17, 12), "In Progress", "Done"),
+        # DR-3: a PR closed with nothing recorded.
+        Event(EventKind.PR_STATE_CHANGED, _at(18, 10), ticket="DR-3", detail="#30: OPEN → CLOSED"),
+        # DR-4: an unanswered confirmation is not a latency.
+        Event(
+            EventKind.FLOW_CREATED,
+            _at(18, 10),
+            ticket="DR-4",
+            extra={"run_id": "DR-4.review.10-1", "state": "awaiting_confirm"},
+        ),
+        Event(
+            EventKind.FLOW_EXPIRED,
+            _at(19, 10),
+            ticket="DR-4",
+            extra={"run_id": "DR-4.review.10-1", "state": "expired"},
+        ),
+    ]
+
+
+def _report(**kw: Any) -> weekly.Report:
+    finding = Finding(finding_id="f", ts=_at(17), reviewer="sec", model="m", label="issue")
+    return weekly.compute(
+        _events(),
+        now=NOW,
+        weeks=2,
+        board=BOARD,
+        work_sessions={"DR-2": ["s2"]},
+        cost_by_ticket={"DR-1": 4.0},
+        findings=[finding, Finding(finding_id="old", ts="2026-01-01T00:00:00Z")],
+        **kw,
+    )
+
+
+def test_percentile_is_nearest_rank() -> None:
+    assert weekly.percentile([], 0.5) is None
+    assert weekly.percentile([5.0], 0.85) == 5.0
+    assert weekly.percentile([1.0, 2.0, 3.0], 0.5) == 2.0
+    assert weekly.percentile([1.0, 2.0, 3.0], 0.85) == 3.0
+    assert weekly.percentile([float(n) for n in range(1, 21)], 0.85) == 17.0
+
+
+def test_weeks_are_iso_weeks_with_the_current_one_partial() -> None:
+    report = _report()
+    assert [w.label for w in report.weeks] == ["2026-W46", "2026-W47"]
+    assert [w.partial for w in report.weeks] == [False, True]
+
+
+def test_throughput_lead_time_and_rework() -> None:
+    w46, w47 = _report().weeks
+    assert w46.done == ["DR-1"]
+    # Lead time from its first move into progress (Nov 10 12:00) to Done.
+    assert w46.lead_sec == [3 * 86400.0]
+    assert (w46.backward_moves, w46.done_with_rework, len(w46.rework_tickets)) == (1, 1, 1)
+    # DR-2 has no observed start: counted, but no lead time — not a zero.
+    assert w47.done == ["DR-2"] and w47.lead_sec == [] and w47.no_start == 1
+
+
+def test_human_wait_is_session_waits_plus_confirm_latency() -> None:
+    w46, w47 = _report().weeks
+    # 10m permission + 30m answer (ended with the session) + 20m confirm.
+    assert w46.human_wait_min == [pytest.approx(60.0)]
+    assert w46.confirm_sec == [1200.0]
+    assert w47.human_wait_min == [0.0]
+    # The expired DR-4 confirmation is not a latency.
+    assert w47.confirm_sec == []
+
+
+def test_agent_success_dedupes_and_buckets_close_reasons() -> None:
+    report = _report()
+    w46, w47 = report.weeks
+    assert (w46.merged, w46.closed, w46.success_rate) == (1, 0, 1.0)
+    assert (w47.merged, w47.closed, w47.success_rate) == (0, 2, 0.0)
+    # The PR-specific reason beats the ticket-wide one; nothing recorded is "unrecorded".
+    assert report.close_reasons == {"superseded": 1, "unrecorded": 1}
+
+
+def test_cost_lane_cycle_time_and_findings() -> None:
+    report = _report()
+    w46, w47 = report.weeks
+    assert w46.cost_per_done == [4.0]
+    assert w47.cost_per_done == []  # no cost data: left out, not free
+    assert list(report.lanes) == ["In Progress", "Review"]
+    assert sorted(report.lanes["In Progress"]) == [18 * 3600.0, 86400.0]
+    assert sorted(report.lanes["Review"]) == [6 * 3600.0, 86400.0]
+    assert w47.findings.findings == 1 and w46.findings.findings == 0
+    assert list(report.reviewers) == ["sec · m"]
+
+
+def test_json_shape_carries_n_with_every_figure() -> None:
+    data = _report().to_dict()
+    w46 = data["weeks"][0]
+    assert w46["lead_time_sec"] == {
+        "n": 1,
+        "p50": 259200.0,
+        "p85": 259200.0,
+        "no_observed_start": 0,
+    }
+    assert w46["agent_success"] == {"merged": 1, "closed_unmerged": 0, "n": 1, "rate": 1.0}
+    assert data["total"]["done"]["n"] == 2
+    assert data["cost_note"].endswith("not a bill")
+    json.dumps(data)
+
+
+def test_old_lines_without_categories_fall_back_on_the_board() -> None:
+    # As the tick wrote them before categories and lanes were logged — and
+    # one older still, with only the detail string.
+    old = [
+        Event(
+            EventKind.TICKET_TRANSITIONED,
+            _at(16),
+            ticket="DR-5",
+            detail="To Do → In Progress",
+            extra={"from_status": "To Do", "to_status": "In Progress", "seq": 1},
+        ),
+        Event(EventKind.TICKET_TRANSITIONED, _at(17), ticket="DR-5", detail="In Progress → Done"),
+    ]
+    report = weekly.compute(old, now=NOW, weeks=1, board=BOARD)
+    (week,) = report.weeks
+    assert week.done == ["DR-5"] and week.lead_sec == [86400.0]
+
+
+def test_an_empty_tape_says_why_it_is_empty() -> None:
+    report = weekly.compute([], now=NOW, weeks=1)
+    assert report.total.done == []
+    assert any("no ticket_transitioned lines" in n for n in report.notes)
+
+
+# --- the CLI ---------------------------------------------------------------------
+
+
+def _shifted(events: list[Event]) -> list[Event]:
+    """The fixture moved by whole weeks so its "now" week is the one before the real clock's.
+
+    The CLI reads the real clock. Whole weeks keep every weekday (so every
+    bucket) where the fixture put it, and landing a week back keeps every
+    line in the past whatever day the suite runs on.
+    """
+    from dataclasses import replace
+    from datetime import timedelta
+
+    real = datetime.now(UTC).date()
+    real_monday = real - timedelta(days=real.weekday())
+    fixture_monday = NOW.date() - timedelta(days=NOW.weekday())
+    offset = timedelta(weeks=(real_monday - fixture_monday).days // 7 - 1)
+    return [replace(e, at=(datetime.fromisoformat(e.at) + offset).isoformat()) for e in events]
+
+
+def _write_log(events: list[Event]) -> None:
+    path = eventlog.log_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as handle:
+        for event in events:
+            handle.write(
+                json.dumps(
+                    {
+                        "kind": str(event.kind),
+                        "at": event.at,
+                        "session_id": event.session_id,
+                        "ticket": event.ticket,
+                        "detail": event.detail,
+                        **({"extra": event.extra} if event.extra else {}),
+                    }
+                )
+                + "\n"
+            )
+
+
+def test_audit_weekly_json(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("EPHOR_TRANSCRIPT_ROOT", str(tmp_path / "transcripts"))
+    _write_log(_shifted(_events()))
+    assert main(["audit", "--weekly", "--weeks", "3", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert len(data["weeks"]) == 3
+    # Without a board.toml the report still reads the logged categories.
+    assert data["total"]["done"]["tickets"] == ["DR-1", "DR-2"]
+
+
+def test_audit_weekly_text(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("EPHOR_TRANSCRIPT_ROOT", str(tmp_path / "transcripts"))
+    _write_log(_shifted(_events()))
+    assert main(["audit", "--weekly"]) == 0
+    out = capsys.readouterr().out
+    for label in ("Done tickets", "lead time", "human wait", "agent success", "equiv $ / Done"):
+        assert label in out
+    assert "not a bill" in out
+    assert main(["audit", "--weekly", "--weeks", "0"]) == 2
+
+
+def test_close_reason_is_recorded_in_the_log(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["work", "close-reason", "dr-7", "superseded", "--pr", "41"]) == 0
+    (event,) = eventlog.read()
+    assert event.kind is EventKind.CLOSE_REASON and event.ticket == "DR-7"
+    assert event.extra == {"reason": "superseded", "pr": 41}
+    assert "PR #41" in capsys.readouterr().out
+    assert main(["work", "close-reason", "nonsense", "abandoned"]) == 2
+    with pytest.raises(SystemExit):
+        main(["work", "close-reason", "DR-7", "bored"])
+    # `ephor work` and `--prune` are unchanged.
+    assert main(["work", "--prune"]) == 0
