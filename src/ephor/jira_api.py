@@ -94,6 +94,8 @@ class Issue:
     status_changed_at: str = ""
     # The site's "Flagged" field is set (see :func:`flagged_field_id`).
     flagged: bool = False
+    # The priority's name ("Highest" … "Lowest", or the site's own), "" if unset.
+    priority: str = ""
 
     @property
     def is_done(self) -> bool:
@@ -221,6 +223,7 @@ def _parse_issue(key: str, payload: object, flagged_field: str = "") -> Issue | 
     # Flagged is a multi-checkbox field: a list holding the "Impediment"
     # option when set, null (or an empty list) when not.
     flag = fields.get(flagged_field) if flagged_field else None
+    rank = fields.get("priority")
     return Issue(
         key=str(payload.get("key") or key),
         status=status_name,
@@ -230,8 +233,23 @@ def _parse_issue(key: str, payload: object, flagged_field: str = "") -> Issue | 
         status_id=status_id,
         assignee_id=assignee_id,
         status_changed_at=_iso_utc(fields.get("statuscategorychangedate")),
+        priority=str(rank.get("name") or "") if isinstance(rank, dict) else "",
         flagged=bool(flag) and isinstance(flag, list | dict | str),
     )
+
+
+def browse_url(key: str) -> str:
+    """The ticket's page on the configured Jira site, or "" when no site is set.
+
+    Only the site is needed to open a ticket in a browser, so this works
+    without the email and token the API calls need. Read from the same
+    variables as :func:`credentials`.
+    """
+    for name in CREDENTIAL_ENV["url"]:
+        base = os.environ.get(name, "").strip().rstrip("/")
+        if base.lower().startswith(("https://", "http://")):
+            return f"{base}/browse/{key}"
+    return ""
 
 
 @dataclass(frozen=True)

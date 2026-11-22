@@ -50,7 +50,6 @@ the work records on a worker thread; the app hands the result to
 from __future__ import annotations
 
 import contextlib
-import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -170,17 +169,8 @@ def gather(*, refresh: bool, force: bool = False) -> LaneData:
 
 
 def jira_browse_url(key: str) -> str:
-    """The ticket's page on the configured Jira site, or "" when no site is set.
-
-    Only the site is needed to open a ticket in a browser, so this works
-    without the email and token the API calls need. Read from the same
-    variables as :func:`ephor.jira_api.credentials`.
-    """
-    for name in jira_api.CREDENTIAL_ENV["url"]:
-        base = os.environ.get(name, "").strip().rstrip("/")
-        if base.lower().startswith(("https://", "http://")):
-            return f"{base}/browse/{key}"
-    return ""
+    """The ticket's page on the configured Jira site (see :func:`ephor.jira_api.browse_url`)."""
+    return jira_api.browse_url(key)
 
 
 class Lanes:

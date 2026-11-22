@@ -325,7 +325,10 @@ policy is deliberately narrow:
   minutes whatever the reason, re-nudged after 30 minutes if it is still
   stuck.
 - **A busy board is one message.** Three or more sessions coming due
-  together collapse into a single "4 sessions need you" digest.
+  together collapse into a single "4 sessions need you" digest, listed
+  most important first — the same order `ephor attention` uses. With
+  `EPHOR_NOTIFY_TOP_ONLY=1`, anything more than one item is a single push
+  for the top one plus "+N more waiting".
 - **Quiet hours.** `EPHOR_NOTIFY_QUIET=22:00-07:00` holds everything but a
   live permission prompt until morning — held, not dropped.
 
@@ -342,9 +345,40 @@ policy is deliberately narrow:
 | `EPHOR_NOTIFY_BATCH_THRESHOLD` | `3` | Sessions due at once before digesting. |
 | `EPHOR_NOTIFY_QUIET` | *(unset)* | `HH:MM-HH:MM`, wraps past midnight. |
 | `EPHOR_NOTIFY_QUIET_STRICT` | `0` | `1` silences permission prompts too. |
+| `EPHOR_NOTIFY_TOP_ONLY` | `0` | `1` pushes only the most important item, with a "+N more" count for the rest. |
 
 `ephor doctor` prints the policy in force, which is usually the answer when
 notifications seem too loud or too quiet.
+
+#### Everything waiting on you, ranked
+
+`ephor attention` (`--json` for scripts) lists every thing that is waiting
+on *you* — not on an agent — best first, each with its ticket, why, how
+long, and where to go: a tmux target, a PR URL, or the `ephor flows
+approve <run>` to type.
+
+| Rank | What |
+|---|---|
+| 1 | an open PR with red CI whose ticket sits in a review lane (a lane or status named *review* or *QA*) — reviewing it is wasted until it is green |
+| 2 | a session waiting on an answer (`WAITING_ANSWER`) |
+| 3 | a flow run awaiting your confirmation |
+| 4 | a session at a permission prompt (`WAITING_PERMISSION`), then an errored one |
+| 5 | a ticket past its lane's `alert_after`, then past `warn_after` (only when nothing above already names it) |
+
+Within a rank the older item goes first — a ticket's age measured against
+its own lane's `warn_after`, a waiting session or run on one common clock —
+and then the higher Jira priority. It reads local state only (session
+files, run files, the flows snapshot), so red CI is known for tickets an
+`on_pr` flow looks up. The notifier orders its digests with the same
+function.
+
+**A review window** is just this, on a cadence: answer everything in one
+sitting every half hour instead of reacting to each interruption, and let
+`[flows] max_awaiting_human` hold new agent work while the list is long.
+
+```sh
+tmux new-window -d -n attention 'watch -c -n 1800 ephor attention'
+```
 
 3. **`ephor start DR-8222 --title "add retry"`** — the other direction:
    ephor fetches the base ref, creates the worktree off it (verifying it

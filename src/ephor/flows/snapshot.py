@@ -100,7 +100,14 @@ TOMBSTONE_KEEP_DAYS = runs.PRUNE_AFTER_DAYS + 7.0
 # reads, and nothing else — an issue document is otherwise tens of kilobytes.
 # The site's "Flagged" custom field is appended when its id is known (see
 # :func:`search_fields`); its id differs from one Jira site to the next.
-SEARCH_FIELDS: tuple[str, ...] = ("summary", "status", "assignee", "statuscategorychangedate")
+SEARCH_FIELDS: tuple[str, ...] = (
+    "summary",
+    "status",
+    "assignee",
+    "statuscategorychangedate",
+    # Only the ranked attention list reads it, as a tie-break.
+    "priority",
+)
 
 
 def search_fields(flagged_field: str = "") -> tuple[str, ...]:
@@ -147,6 +154,8 @@ class TicketState:
     # and what ``ephor flows explain`` names for an on_exit rule.
     from_status: str = ""
     from_status_id: str = ""
+    # Jira's priority name ("High", "Medium", ...), "" when the site has none.
+    priority: str = ""
 
     @property
     def status_identity(self) -> str:
@@ -182,6 +191,7 @@ class TicketState:
             "flagged": self.flagged,
             "from_status": self.from_status,
             "from_status_id": self.from_status_id,
+            "priority": self.priority,
         }
 
     @classmethod
@@ -201,6 +211,7 @@ class TicketState:
             flagged=data.get("flagged") is True,
             from_status=as_str(data.get("from_status")),
             from_status_id=as_str(data.get("from_status_id")),
+            priority=as_str(data.get("priority")),
         )
 
     @classmethod
@@ -215,6 +226,7 @@ class TicketState:
             seq=seq,
             unseen_ticks=0,
             flagged=issue.flagged,
+            priority=issue.priority,
         )
 
 

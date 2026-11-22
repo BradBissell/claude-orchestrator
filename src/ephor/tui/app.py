@@ -69,6 +69,7 @@ from ephor.account_usage import (
 from ephor.account_usage import (
     save_store as save_account_store,
 )
+from ephor.attention import is_review_lane
 from ephor.board import BoardConfig
 from ephor.constants import WORK_ATTENTION_DISPLAY, AgentStatus, WorkAttention
 from ephor.flows import runs as flow_runs
@@ -754,6 +755,15 @@ class EphorApp(App[int]):
         work = self._work_attention(agent)
         if work is not None:
             pr = self._prs.cached(agent.cwd)
+            # Red CI on a ticket in a review lane leads the ranking (it
+            # blocks the review everything else in the lane queues behind).
+            rank_kind = ""
+            if (
+                work is WorkAttention.CI_FAILED
+                and ticket
+                and is_review_lane(self._lanes.column(self._lanes.lane_of(ticket)))
+            ):
+                rank_kind = "CI_RED_REVIEW"
             self._attention.append(
                 Attention(
                     session_id=agent.session_id,
@@ -761,6 +771,7 @@ class EphorApp(App[int]):
                     label=label,
                     detail=f"{WORK_ATTENTION_DISPLAY[work][1]} — {where}",
                     url=pr.url if pr is not None else "",
+                    rank_kind=rank_kind,
                 )
             )
 

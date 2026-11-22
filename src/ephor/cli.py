@@ -166,6 +166,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     audit_p.add_argument("--json", action="store_true", help="With --weekly: emit JSON")
 
+    attention_p = subparsers.add_parser(
+        "attention", help="Everything waiting on you, best first, with where to go for each"
+    )
+    attention_p.add_argument("--json", action="store_true", help="Emit JSON")
+
     work_p = subparsers.add_parser("work", help="List work items — ticket, PR, CI, Jira status")
     work_p.add_argument(
         "--prune", action="store_true", help="Drop records untouched for 30 days and exit"
@@ -344,6 +349,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if getattr(args, "work_command", None) == "close-reason":
             return _cmd_close_reason(args.ticket, args.reason, pr=args.pr)
         return _cmd_work(prune=bool(args.prune))
+    if args.command == "attention":
+        return _cmd_attention(as_json=bool(args.json))
     if args.command == "audit" and args.weekly:
         return _cmd_audit_weekly(weeks=args.weeks, as_json=bool(args.json))
     if args.command == "audit":
@@ -1429,6 +1436,62 @@ def _print_audit_summary(
             f"[yellow]note[/yellow] tokens counted but not priced for: "
             f"{', '.join(summary.unpriced_models)}"
         )
+
+
+def _cmd_attention(*, as_json: bool) -> int:
+    """Everything waiting on you, ranked (:mod:`ephor.attention`). Reads local state only.
+
+    Run on a cadence — every half hour, say — it is a review window: one
+    batch of answers instead of a reaction to each interruption.
+    """
+    import json as _json
+
+    from ephor import attention, board, jira_api, work_items
+    from ephor.flows import runs
+    from ephor.flows import snapshot as board_snapshot
+
+    config = board.load()
+    settings = config.board if config is not None and config.lanes_ok else None
+    session_ticket = {
+        sid: key for key, item in work_items.load_all().items() for sid in item.session_ids
+    }
+    items = attention.collect(
+        sessions=StateManager().scan(),
+        all_runs=runs.list_runs(),
+        snapshot=board_snapshot.load(),
+        board=settings,
+        now=datetime.now(UTC),
+        session_ticket=session_ticket,
+        browse_url=jira_api.browse_url,
+    )
+    if as_json:
+        print(_json.dumps([item.to_dict() for item in items], indent=1))
+        return 0
+    if not items:
+        print("ephor: nothing is waiting on you")
+        return 0
+    from rich.console import Console
+    from rich.markup import escape
+    from rich.table import Table
+
+    console = Console(highlight=False)
+    table = Table(show_header=True, header_style="bold", box=None, pad_edge=False)
+    for column in ("#", "why", "ticket", "age"):
+        table.add_column(column, no_wrap=True)
+    table.add_column("what", overflow="fold")
+    table.add_column("go", overflow="fold")
+    for place, item in enumerate(items, 1):
+        age = _fmt_span(item.age_sec)
+        table.add_row(
+            str(place),
+            item.kind.lower().replace("_", " "),
+            item.ticket or "—",
+            age,
+            escape(item.reason),
+            escape(item.jump) or "[dim]—[/dim]",
+        )
+    console.print(table)
+    return 0
 
 
 def _cmd_close_reason(ticket: str, reason: str, *, pr: int = 0) -> int:

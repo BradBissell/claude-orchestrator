@@ -103,6 +103,9 @@ src/ephor/
 ├── work_items.py              ← per-ticket record: branch, worktree, PR, Jira, sessions
 ├── eventlog.py                ← append-only NDJSON tape of transitions (`ephor log`)
 ├── audit.py                   ← session cost/speed joined to outcome (`ephor audit`)
+├── weekly.py                  ← factory metrics per ISO week from the tape (`ephor audit --weekly`)
+├── review_findings.py         ← reader for the review skills' findings NDJSON
+├── attention.py               ← the one ranking of what waits on you (`ephor attention`, notify digests)
 ├── launcher.py                ← `ephor start` / `ephor resume`: worktree + tmux + $EPHOR_TICKET
 ├── permissions.py             ← writes the decisions the hook handler emits
 ├── jira_api.py                ← opt-in Jira read: status, summary, assignee, drift, board search
