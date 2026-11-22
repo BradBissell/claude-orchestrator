@@ -803,3 +803,12 @@ def test_a_flows_own_mcp_config_is_part_of_what_it_runs() -> None:
     assert plain.action_fingerprint != narrowed.action_fingerprint
     # A rule without one keeps the fingerprint it had before the key existed.
     assert plain.action_fingerprint == replace(plain, mcp_config="").action_fingerprint
+
+
+def test_max_awaiting_human_defaults_off_and_accepts_zero() -> None:
+    assert _rules("").flows.max_awaiting_human == 0
+    assert _rules("[flows]\nmax_awaiting_human = 0\n").flows.max_awaiting_human == 0
+    assert _rules("[flows]\nmax_awaiting_human = 4\n").flows.max_awaiting_human == 4
+    for bad in ("-1", "true", '"4"', "2.5"):
+        config = _rules(f"[flows]\nmax_awaiting_human = {bad}\n")
+        assert any("max_awaiting_human must be" in e for e in config.flow_errors), bad

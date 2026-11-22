@@ -1451,8 +1451,20 @@ def _guard(
             f"ticket_breaker: {per_ticket} agent launches for {run.ticket} in the last hour",
         )
     if context.all_sessions() is None:
-        # Unknown never means unmet: a scan that failed is not zero agents.
+        # Unknown never means unmet: a scan that failed is not zero agents
+        # — and not zero sessions waiting on you either, so this also stands
+        # in for max_awaiting_human when the scan cannot be read.
         return "scan_failed", "session scan failed — cannot count live agents"
+    limit = settings.max_awaiting_human
+    if limit > 0:
+        # Before the queue: a run held here is not waiting its turn for a
+        # slot, it is waiting for you to clear your own queue, so it is
+        # blocked (confirm_ttl) rather than queued (queue_ttl).
+        waiting = awaiting_human(
+            context.all_sessions() or [], ledger.runs.values(), exclude=run.run_id
+        )
+        if waiting >= limit:
+            return "max_awaiting_human", f"human queue full ({waiting}/{limit})"
     # The agent queue. A slot is a session still at work: one idle past
     # ``settle`` has finished (opened its PR, answered, gone quiet) and frees
     # its slot without anybody closing its window. The scan is from before
@@ -1466,6 +1478,27 @@ def _guard(
             f"queued: {active}/{settings.max_active_agents} agent slots busy",
         )
     return _launch_guard(ledger, context, run.ticket)
+
+
+AWAITING_HUMAN_STATUSES = frozenset({AgentStatus.WAITING_PERMISSION, AgentStatus.WAITING_ANSWER})
+
+
+def awaiting_human(
+    sessions: Iterable[AgentState], all_runs: Iterable[Run], *, exclude: str = ""
+) -> int:
+    """How many things are blocked on the human right now (``max_awaiting_human``).
+
+    A session at a permission prompt or a question, and a flow run awaiting
+    confirmation (``exclude``, the run being judged, is not waiting on
+    anybody: it is the thing that wants to launch). ``ERROR`` is left out:
+    an errored agent has stopped, but nothing it does next waits on an
+    answer from you, and counting it would let one crash hold every flow.
+    """
+    waiting = sum(1 for a in sessions if a.status in AWAITING_HUMAN_STATUSES)
+    waiting += sum(
+        1 for r in all_runs if r.state is RunState.AWAITING_CONFIRM and r.run_id != exclude
+    )
+    return waiting
 
 
 def _ago(raw: str, now: datetime) -> str:
@@ -1840,6 +1873,8 @@ def _explain_rule(
         gate = (
             "paused"
             if guard_key == "paused"
+            else "human queue"
+            if guard_key == "max_awaiting_human"
             else "caps"
             if "launch_guard" not in guard_key
             else "launch guard"

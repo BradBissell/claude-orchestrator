@@ -324,7 +324,8 @@ re-arms a stuck, failed or expired one. `blocked` is a guard's "not now" and
 is retried while the event is still current — a failed launch with an
 exponential backoff. Guards run in a fixed order — pause flag, then for
 `command =` flows their own hourly cap, and for agent flows the hourly cap,
-the per-ticket breaker, the live-agent cap and the launch guard — followed
+the per-ticket breaker, `max_awaiting_human` (off by default), the live-agent
+cap and the launch guard — followed
 by an uncached `GET issue` re-check. Flows launch in detached tmux windows
 named `flow:<KEY>:<flow>`; `command =` flows run under a wrapper that writes
 `runs/<run_id>.exit`, which a later tick folds into `done` / `failed`, and

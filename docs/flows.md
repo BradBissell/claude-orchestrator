@@ -196,6 +196,7 @@ which repo to ask `gh` about.
 | `max_runs_per_hour` | `6` | Agent (`start =`) launches across all flows in the last hour. |
 | `ticket_breaker` | `3` | Agent launches for one ticket in the last hour before that ticket's agent flows are blocked. |
 | `max_commands_per_hour` | `60` | `command =` launches across all flows in the last hour. A separate budget: a notification script neither uses up nor waits behind the agent caps. |
+| `max_awaiting_human` | `0` (off) | Back-pressure from you. When this many things are waiting on you — live sessions at a permission prompt (`WAITING_PERMISSION`) or a question (`WAITING_ANSWER`), plus flow runs awaiting your confirmation — approved agent (`start =`) runs are held as `blocked: human queue full (5/4)` instead of launched, and retried every tick. More agents would only lengthen the queue at the one station that can't scale. `command =` flows are unaffected; an errored session (`ERROR`) doesn't count. |
 | `max_event_age` | `"30m"` | A tick after a longer gap creates every run as `stale` and waiting for confirmation. |
 | `confirm_ttl` | `"24h"` | A run that nobody approves within this time expires. So does an approved (or `auto`) run that a guard or a pause has held this long since it was approved (or created): a yes from days ago does not launch today. |
 | `queue_ttl` | `"3d"` | How long an approved agent run may wait in the queue for a slot before it expires (`queued past queue_ttl`). Used instead of `confirm_ttl` while the run is queued. |
@@ -375,7 +376,11 @@ Before a claimed run launches, the guards are checked in this order:
 1. the pause flag (`ephor flows pause`);
 2. `command =` flows: `max_commands_per_hour`, and that is all;
 3. agent (`start =`) flows: `max_runs_per_hour`, `ticket_breaker`,
-   the **agent queue** (`max_active_agents`), and the **launch guard**. The guard refuses if a
+   **`max_awaiting_human`** (when set), the **agent queue**
+   (`max_active_agents`), and the **launch guard**. `max_awaiting_human`
+   comes before the queue: a run held because *you* are the bottleneck is
+   `blocked` and ages out on `confirm_ttl`, rather than taking a place in
+   the queue for an agent slot. The launch guard refuses if a
    live session is already bound to the ticket (by a fact — a pin,
    `EPHOR_TICKET`, its branch — not a session that merely mentions the key),
    a session was launched on it in the last 10 minutes (a dashboard restart
@@ -383,7 +388,8 @@ Before a claimed run launches, the guards are checked in this order:
    session that is still live. A session that has been idle (or waiting at
    its prompt) for longer than `settle` doesn't count as on the ticket: it
    has finished with it, and it frees its agent slot too. A
-   session scan that fails blocks too: an unknown count is not zero;
+   session scan that fails blocks too: an unknown count is not zero — of
+   live agents, or of sessions waiting on you;
 4. an uncached re-read of the ticket from Jira. An `on_enter` run whose
    ticket has already left the status expires, and so does any
    `assignee = "me"` run whose ticket is no longer yours. A re-read that
@@ -476,7 +482,7 @@ from `⊘` blocked ones.
 | `ephor flows watch [--interval 60]` | Tick every interval until Ctrl-C, printing only when something happened |
 | `ephor flows ls [--all] [--ticket K] [--flow F]` | Runs, newest first (finished ones for a day, or all with `--all`), optionally for one ticket or flow |
 | `ephor flows show <run>` | One run in full: state, reason, attempts, every timestamp, its payload, and the last lines of its output (`command =` flows) |
-| `ephor flows explain <KEY> [flow]` | For each flow (or the one named), whether it would fire on the ticket now, and if not, the first gate that stops it: `not on board`, `adopting`, `assignee`, `status match`, `no event`, `run exists` (with its state), `jql`, `no repo`, `PR lookup not due`, `paused`, `caps`, `launch guard`. Uses the tick's own checks against the last snapshot. Read-only: it writes and launches nothing |
+| `ephor flows explain <KEY> [flow]` | For each flow (or the one named), whether it would fire on the ticket now, and if not, the first gate that stops it: `not on board`, `adopting`, `assignee`, `status match`, `no event`, `run exists` (with its state), `jql`, `no repo`, `PR lookup not due`, `paused`, `caps`, `human queue`, `launch guard`. Uses the tick's own checks against the last snapshot. Read-only: it writes and launches nothing |
 | `ephor flows approve <run>` / `deny <run>` | Answer a run that is awaiting confirmation. `<run>` may be a unique prefix, but the ticket key must be typed whole |
 | `ephor flows retry <run>` | Put a stuck, failed or expired run back to awaiting confirmation |
 | `ephor flows pause` / `resume` | Stop / restart all dispatching. `resume` says how many held runs will go |
@@ -647,7 +653,8 @@ session doesn't exist, stays `blocked` and is retried with a backoff (1, 2,
 - **A run is blocked.** `ephor flows ls` shows the reason, `ephor flows show
   <run>` everything else. A `launch guard` reason means an agent is already
   on the ticket; `no repo` means you need a `[repos]` entry (or the flow's
-  `repo`).
+  `repo`); `human queue full (5/4)` means `max_awaiting_human` is holding it
+  until you answer something (`ephor attention` lists what).
 - **The board search fails.** The message carries Jira's HTTP status and
   its own words (`HTTP 401` is the token, `HTTP 400` usually the JQL). On
   `HTTP 429` ephor honours Jira's `Retry-After`: ticks don't search again

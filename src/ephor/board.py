@@ -229,6 +229,12 @@ class FlowSettings:
     queue_ttl: float = 3 * 24 * 3600.0
     pr_interval: float = 5 * 60.0
     settle: float = 10 * 60.0
+    # Back-pressure from the human: with this many things waiting on you
+    # (sessions at a permission prompt or a question, runs awaiting your
+    # confirmation), agent runs are held rather than launched — more agents
+    # would only lengthen the queue at the one station that cannot scale.
+    # 0 turns the guard off.
+    max_awaiting_human: int = 0
     # A Claude Code MCP profile (a --mcp-config file) for every start= flow
     # that does not name its own. "" launches agents with their usual servers.
     mcp_config: str = ""
@@ -799,7 +805,13 @@ def _parse_flow_settings(raw: object, errors: list[str]) -> FlowSettings:
     if not isinstance(raw, dict):
         errors.append("[flows] must be a table (flow rules are [[flow]], singular)")
         return FlowSettings()
-    known = {"tmux_session", "mcp_config", *_FLOW_INT_FIELDS, *_FLOW_DURATION_FIELDS}
+    known = {
+        "tmux_session",
+        "mcp_config",
+        "max_awaiting_human",
+        *_FLOW_INT_FIELDS,
+        *_FLOW_DURATION_FIELDS,
+    }
     for key in raw:
         if key not in known:
             errors.append(f"[flows]: unknown key {key!r}")
@@ -818,6 +830,14 @@ def _parse_flow_settings(raw: object, errors: list[str]) -> FlowSettings:
         mcp = _mcp_config_value(raw["mcp_config"], "[flows]", errors)
         if mcp is not None:
             values["mcp_config"] = mcp
+
+    if "max_awaiting_human" in raw:
+        limit = raw["max_awaiting_human"]
+        # Unlike the caps, 0 is meaningful here: it is "off", the default.
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            errors.append("[flows] max_awaiting_human must be a whole number (0 turns it off)")
+        else:
+            values["max_awaiting_human"] = limit
 
     for name in _FLOW_INT_FIELDS:
         if name not in raw:

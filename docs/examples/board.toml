@@ -41,6 +41,8 @@ max_active_agents = 4      # agent slots: sessions still at work; more approved 
 max_runs_per_hour = 6      # agent (start =) launches across all flows, per hour
 ticket_breaker = 3         # agent launches per ticket per hour
 max_commands_per_hour = 60 # command = launches per hour (a separate budget)
+max_awaiting_human = 0     # hold agent runs while this many things wait on you
+                           # (permission prompts, questions, runs to confirm); 0 = off
 max_event_age = "30m"      # after a longer gap every new run waits for confirmation
 confirm_ttl = "24h"        # unanswered runs expire
 queue_ttl = "3d"           # a run queued for a slot this long expires

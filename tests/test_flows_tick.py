@@ -691,6 +691,99 @@ def test_max_active_agents_queues_behind_every_working_session(world: World, rep
     assert runs.is_queued(run) and runs.badge(run) == "⧗ review"
 
 
+SECOND = {"name": "second", "on_enter": "Peer Review", "start": "/second {ticket}"}
+
+
+def test_max_awaiting_human_holds_agent_runs_while_the_human_queue_is_full(
+    world: World, repo: Path
+) -> None:
+    config = _config(REVIEW, SECOND, repos={"DR": str(repo)}, max_awaiting_human=3)
+    _approved_review(world, config)
+    # DR-1.second is still awaiting confirmation: one thing waiting on you.
+    second = runs.load("DR-1.second.10-1")
+    assert second is not None and second.state is RunState.AWAITING_CONFIRM
+    world.sessions = [
+        _agent("s1", status="WAITING_PERMISSION"),
+        _agent("s2", status="WAITING_ANSWER"),
+        # Neither of these is waiting on the human.
+        _agent("s3", status="ERROR"),
+        _agent("s4", status="DEAD"),
+    ]
+    world.tick(config, T0 + timedelta(minutes=2))
+    run = runs.load("DR-1.review.10-1")
+    assert run is not None
+    assert (run.state, run.block_key) == (RunState.BLOCKED, "max_awaiting_human")
+    assert run.reason == "human queue full (3/3)"
+    # Blocked, not queued: it ages out on confirm_ttl like any guard's hold.
+    assert not runs.is_queued(run)
+    assert world.launch.windows == []
+    # Logged once, not once a tick.
+    world.tick(config, T0 + timedelta(minutes=3))
+    held = [e for e in _events(eventlog.EventKind.FLOW_BLOCKED) if e.ticket == "DR-1"]
+    assert len(held) == 1
+    # One answer brings the queue under the limit, and the next tick launches.
+    world.sessions[0] = _agent("s1", status="WORKING")
+    world.tick(config, T0 + timedelta(minutes=4))
+    run = runs.load("DR-1.review.10-1")
+    assert run is not None and run.state is RunState.LAUNCHED
+
+
+def test_max_awaiting_human_is_off_by_default(world: World, repo: Path) -> None:
+    config = _config(REVIEW, repos={"DR": str(repo)}, max_active_agents=10)
+    _approved_review(world, config)
+    world.sessions = [_agent(f"s{n}", status="WAITING_ANSWER") for n in range(5)]
+    world.tick(config, T0 + timedelta(minutes=2))
+    run = runs.load("DR-1.review.10-1")
+    assert run is not None and run.state is RunState.LAUNCHED
+
+
+def test_max_awaiting_human_spares_command_flows(world: World) -> None:
+    config = _config(NOTIFY, max_awaiting_human=1)
+    world.sessions = [_agent(f"s{n}", status="WAITING_ANSWER") for n in range(5)]
+    _baseline(world, config)
+    _move_to_review(world, config, T0 + timedelta(minutes=1))
+    run = runs.load("DR-1.notify.10-1")
+    assert run is not None and run.state is RunState.LAUNCHED
+
+
+def test_max_awaiting_human_blocks_when_the_session_scan_fails(world: World, repo: Path) -> None:
+    config = _config(REVIEW, repos={"DR": str(repo)}, max_awaiting_human=5)
+    _approved_review(world, config)
+
+    def boom() -> list[AgentState]:
+        raise PermissionError("state dir unreadable")
+
+    flows_tick.run(config, deps=replace(world.deps(), sessions=boom), now=T0 + timedelta(minutes=2))
+    run = _only_run()
+    # Unknown never means unmet: an unread scan is not an empty human queue.
+    assert run.state is RunState.BLOCKED and "session scan failed" in run.reason
+    assert world.launch.windows == []
+
+
+def test_max_awaiting_human_does_not_count_the_run_being_judged() -> None:
+    mine = Run(
+        run_id="DR-1.review.10-1",
+        flow="review",
+        ticket="DR-1",
+        trigger="on_enter",
+        generation="10-1",
+        state=RunState.AWAITING_CONFIRM,
+        created_at=runs.iso(T0),
+        updated_at=runs.iso(T0),
+    )
+    assert flows_tick.awaiting_human([], [mine], exclude=mine.run_id) == 0
+    assert flows_tick.awaiting_human([_agent("s", status="WAITING_ANSWER")], [mine]) == 2
+
+
+def test_explain_names_the_human_queue(world: World, repo: Path) -> None:
+    config = _config(REVIEW, repos={"DR": str(repo)}, max_awaiting_human=1)
+    _approved_review(world, config)
+    world.sessions = [_agent("s1", status="WAITING_PERMISSION")]
+    explained = _explain(world, config)
+    assert explained["review"].gate == "human queue"
+    assert explained["review"].detail == "human queue full (1/1)"
+
+
 @pytest.mark.parametrize("how", ["session", "started", "work"])
 def test_the_launch_guard_refuses_a_ticket_someone_is_on(
     world: World, repo: Path, how: str
