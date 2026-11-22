@@ -298,6 +298,18 @@ def link_env_files(root: Path, target: Path) -> int:
     return linked
 
 
+def tmux_literal(value: str) -> str:
+    """``value`` escaped so tmux reads it literally where it expands formats.
+
+    ``new-window`` runs its ``-n`` name and ``-c`` directory through the
+    format expander, and in a format ``#(cmd)`` *runs* ``cmd`` — so a
+    repository directory named ``#(curl … | sh)`` would execute on ``ephor
+    start`` or ``ephor resume``, before any agent (or sandbox) exists. ``##``
+    is tmux's escape for a literal ``#``.
+    """
+    return value.replace("#", "##")
+
+
 def valid_tmux_session(name: str) -> bool:
     """True when ``name`` is usable as ``-t <name>:`` without tmux misreading it."""
     return bool(_TMUX_SESSION_RE.match(name or ""))
@@ -348,7 +360,8 @@ def open_window(
         args.append("-d")
     if target_session:
         args.extend(["-t", f"={target_session}:"])
-    args.extend(["-n", name, "-c", str(cwd), full])
+    # Both are format-expanded by tmux (see tmux_literal); the command is not.
+    args.extend(["-n", tmux_literal(name), "-c", tmux_literal(str(cwd)), full])
     code, out, err = _run(args)
     if code != 0:
         return None, "", f"tmux new-window failed: {err or 'unknown error'}"

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -722,3 +724,55 @@ def test_start_passes_the_flow_run_and_mcp_profile_to_the_agent(
     assert seen["env"]["OTEL_RESOURCE_ATTRIBUTES"] == (
         "ephor.ticket=DR-1,ephor.run_id=DR-1.impl.3-1,ephor.flow=impl"
     )
+
+
+# --- tmux format injection (H5) ---------------------------------------------
+
+
+def test_open_window_escapes_formats_in_the_name_and_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """tmux expands ``-n`` and ``-c`` as formats, where ``#(cmd)`` runs ``cmd``."""
+    calls = _capture_run(monkeypatch)
+    hostile = tmp_path / "#(touch pwned)"
+    launcher.open_window("#(id)#{pane_id}", hostile, "sh", {})
+    args = calls[0]
+    assert args[args.index("-n") + 1] == "##(id)##{pane_id}"
+    assert args[args.index("-c") + 1] == str(tmp_path / "##(touch pwned)")
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="tmux not installed")
+def test_open_window_does_not_run_a_command_hidden_in_the_directory_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End to end against a private tmux server: the directory is entered, not run."""
+    sock_dir = tmp_path / "sock"
+    sock_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("TMUX_TMPDIR", str(sock_dir))
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.delenv("TMUX_PANE", raising=False)
+    marker = tmp_path / "PWNED"
+    # No "/" in a directory name, so the payload finds its target through
+    # the environment the tmux server inherits.
+    monkeypatch.setenv("EPHOR_H5_MARKER", str(marker))
+    payload = "#(touch $EPHOR_H5_MARKER)"
+    hostile = tmp_path / payload
+    hostile.mkdir()
+    tmux = ["tmux", "-f", "/dev/null"]
+    subprocess.run([*tmux, "new-session", "-d", "-s", "h5probe", "sleep 30"], check=True)
+    try:
+        window, pane, _ = launcher.open_window(
+            payload, hostile, "sleep 30", {}, detached=True, target_session="h5probe"
+        )
+        assert window is not None
+        time.sleep(1.0)  # #() jobs run asynchronously
+        info = subprocess.run(
+            [*tmux, "display-message", "-p", "-t", pane, "#{pane_current_path}\t#{window_name}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.rstrip("\n")
+        assert info == f"{hostile}\t{payload}"
+        assert not marker.exists()
+    finally:
+        subprocess.run([*tmux, "kill-server"], check=False, capture_output=True)
