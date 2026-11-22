@@ -51,7 +51,6 @@ The line contract (one JSON object per line)::
 
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
@@ -59,6 +58,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ephor import ndjson
 from ephor.config import state_dir
 from ephor.flows import printable
 
@@ -167,22 +167,15 @@ def read(path: Path | None = None) -> FindingsLog:
     """
     target = path or findings_path()
     try:
-        raw = target.read_text(errors="replace")
+        lines = list(ndjson.objects(target))
     except OSError:
         return FindingsLog()
     found: dict[tuple[str, int | None, str], Finding] = {}
     by_id: dict[str, list[tuple[str, int | None, str]]] = {}
     pending: list[dict[str, Any]] = []
     malformed = 0
-    for line in raw.splitlines():
-        if not line.strip():
-            continue
-        try:
-            data = json.loads(line)
-        except ValueError:
-            malformed += 1
-            continue
-        if not isinstance(data, dict) or not _text(data.get("finding_id")):
+    for data in lines:
+        if data is None or not _text(data.get("finding_id")):
             malformed += 1
             continue
         event = _text(data.get("event")).lower()

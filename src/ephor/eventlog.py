@@ -37,6 +37,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from ephor import ndjson
 from ephor.config import state_dir
 from ephor.filelock import locked
 
@@ -201,17 +202,11 @@ def read(
     path = log_path()
     for candidate in (path.with_suffix(".ndjson.1"), path):
         try:
-            raw = candidate.read_text()
+            lines = list(ndjson.objects(candidate))
         except OSError:
             continue
-        for line in raw.splitlines():
-            if not line.strip():
-                continue
-            try:
-                data = json.loads(line)
-            except (json.JSONDecodeError, ValueError):
-                continue
-            if not isinstance(data, dict):
+        for data in lines:
+            if data is None:
                 continue
             event = Event.from_dict(data)
             if event is None:
