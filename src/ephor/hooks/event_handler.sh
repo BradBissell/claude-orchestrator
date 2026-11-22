@@ -55,7 +55,15 @@ export PATH
 # --- paths ----------------------------------------------------------------
 STATE_DIR="${EPHOR_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ephor/sessions}"
 PENDING_DIR="${EPHOR_PENDING_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ephor/pending}"
-LOCK_DIR="${EPHOR_LOCK_DIR:-${XDG_RUNTIME_DIR:-/tmp}/ephor/locks}"
+# Locks live in the per-user runtime dir, else beside the state files --
+# never a shared /tmp path another user could create first (and own).
+if [ -n "${EPHOR_LOCK_DIR:-}" ]; then
+  LOCK_DIR="$EPHOR_LOCK_DIR"
+elif [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+  LOCK_DIR="$XDG_RUNTIME_DIR/ephor/locks"
+else
+  LOCK_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/ephor/locks"
+fi
 SCHEMA_VERSION=4
 
 # Which coding-agent CLI fired this hook. Most agents set it via a shell
@@ -78,6 +86,13 @@ if [ -n "${GROK_HOOK_EVENT:-}${GROK_SESSION_ID:-}" ]; then
 fi
 
 mkdir -p "$STATE_DIR" "$PENDING_DIR" "$LOCK_DIR" 2>/dev/null || ephor_exit_open
+# Each must be a real directory we own: one somebody else created (or a
+# symlink to theirs) would let them hold our locks or read our state.
+for _d in "$STATE_DIR" "$PENDING_DIR" "$LOCK_DIR"; do
+  if [ -L "$_d" ] || [ ! -d "$_d" ] || [ ! -O "$_d" ]; then
+    ephor_exit_open
+  fi
+done
 chmod 0700 "$STATE_DIR" "$PENDING_DIR" "$LOCK_DIR" 2>/dev/null || true
 
 # --- read input -----------------------------------------------------------

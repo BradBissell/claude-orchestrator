@@ -1242,3 +1242,27 @@ def test_the_hook_keeps_the_settings_profiles_a_launch_declared(state_env: dict[
     assert _fire_hook(stop, state_env).returncode == 0
     parsed = AgentState.from_dict(_read_state(state_env, sid))
     assert parsed.settings_profiles == ("/p/sandbox.json", "/p/x.json")
+
+
+def test_lock_dir_never_falls_back_to_tmp(state_env: dict[str, str], tmp_path: Path) -> None:
+    """With no EPHOR_LOCK_DIR or XDG_RUNTIME_DIR, locks go beside the state, not /tmp."""
+    env = {k: v for k, v in state_env.items() if k != "EPHOR_LOCK_DIR"}
+    env["XDG_STATE_HOME"] = str(tmp_path / "xdg-state")
+    sid = "sess-lockdir"
+    start = {"session_id": sid, "hook_event_name": "SessionStart", "cwd": "/tmp/p"}
+    assert _fire_hook(start, env).returncode == 0
+    assert _state_file(state_env, sid).exists()
+    assert (tmp_path / "xdg-state" / "ephor" / "locks" / f"{sid}.lock").exists()
+
+
+def test_a_lock_dir_that_is_a_symlink_is_refused(state_env: dict[str, str], tmp_path: Path) -> None:
+    """Someone else's directory (here: one reached through a symlink) is not ours to lock in."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    link = tmp_path / "locklink"
+    link.symlink_to(elsewhere)
+    env = {**state_env, "EPHOR_LOCK_DIR": str(link)}
+    start = {"session_id": "sess-symlink", "hook_event_name": "SessionStart", "cwd": "/tmp/p"}
+    assert _fire_hook(start, env).returncode == 0
+    assert not _state_file(state_env, "sess-symlink").exists()
+    assert list(elsewhere.iterdir()) == []
