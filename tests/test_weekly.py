@@ -390,6 +390,34 @@ def test_leaving_the_board_ends_the_visit_and_the_cycle() -> None:
     assert week.lead_sec == [2 * 86400.0] and week.estimated_start == 1
 
 
+def test_a_reopened_tickets_second_cycle_does_not_recount_the_first_cycles_waits() -> None:
+    events = [
+        Event(EventKind.SESSION_STARTED, _at(16, 0), session_id="s1", ticket="DR-3"),
+        _move("DR-3", _at(16, 1), "To Do", "In Progress"),
+        _status("s1", _at(16, 2), "WORKING", "WAITING_ANSWER", ticket="DR-3"),
+        _status("s1", _at(16, 5), "WAITING_ANSWER", "WORKING", ticket="DR-3"),
+        _move("DR-3", _at(16, 6), "In Progress", "Done"),
+        # Reopened into a done-category status, then finished from review:
+        # the second cycle's move into progress was never seen.
+        Event(
+            EventKind.TICKET_TRANSITIONED,
+            _at(17, 6),
+            ticket="DR-3",
+            extra={
+                "from_status": "Done",
+                "to_status": "Reopened",
+                "appeared": False,
+                "from_category": "done",
+                "to_category": "done",
+            },
+        ),
+        _move("DR-3", _at(18, 6), "Peer Review", "Done"),
+    ]
+    (week,) = weekly.compute(events, now=NOW, weeks=1, board=BOARD).weeks
+    assert week.done == ["DR-3", "DR-3"]
+    assert week.human_wait_min == [180.0, 0.0]
+
+
 # --- the CLI ---------------------------------------------------------------------
 
 

@@ -256,6 +256,18 @@ class Completion:
     # The start is Jira's category-change date for a ticket that came into
     # view already in progress, not a move the tick saw.
     start_estimated: bool = False
+    # The ticket's previous completion, if any: nothing before it belongs
+    # to this cycle, whether or not this cycle's start was seen.
+    previous_done_at: datetime | None = None
+
+    @property
+    def floor(self) -> datetime:
+        """The earliest moment that can belong to this cycle."""
+        return (
+            self.started_at
+            or self.previous_done_at
+            or datetime.min.replace(tzinfo=self.done_at.tzinfo)
+        )
 
 
 def completions(all_moves: Sequence[Move]) -> list[Completion]:
@@ -273,6 +285,7 @@ def completions(all_moves: Sequence[Move]) -> list[Completion]:
     done: list[Completion] = []
     for ticket, history in by_ticket.items():
         cycle: list[Move] = []
+        previous: datetime | None = None
         for move in history:
             if move.appeared:
                 # Back on the board after a spell out of view: whatever began
@@ -308,8 +321,10 @@ def completions(all_moves: Sequence[Move]) -> list[Completion]:
                     started_at=start,
                     backward_moves=sum(1 for m in cycle if m.backward),
                     start_estimated=estimated,
+                    previous_done_at=previous,
                 )
             )
+            previous = move.at
             cycle = []
     done.sort(key=lambda c: c.done_at)
     return done
@@ -639,9 +654,10 @@ def compute(
         week = bucket(done.done_at)
         if week is None:
             continue
-        # Waits in this cycle: from its observed start, or from any time
-        # before it finished when the start was never seen.
-        floor = done.started_at or datetime.min.replace(tzinfo=done.done_at.tzinfo)
+        # Waits in this cycle: from its observed start; when the start was
+        # never seen, from the ticket's previous completion (or any time
+        # before this one, for its first) — never a wait already counted.
+        floor = done.floor
         waited = 0.0
         for wait in waits:
             if wait.ticket != done.ticket:
