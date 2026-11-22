@@ -61,6 +61,12 @@ def test_start_mcp_config_must_exist_and_is_claude_only(
     assert "ignored for provider 'codex'" in capsys.readouterr().err
     assert seen["mcp_config"] == ""
 
+    # A profile for an agent that will not be launched is a mistake, not a no-op.
+    seen.clear()
+    assert main(["start", "DR-1", "--no-agent", "--mcp-config", str(profile)]) == 2
+    assert "--no-agent launches no agent" in capsys.readouterr().err
+    assert seen == {}
+
 
 def test_resume_needs_an_unambiguous_session(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["resume", "nosuch"]) == 1

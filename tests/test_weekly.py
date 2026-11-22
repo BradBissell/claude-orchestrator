@@ -631,6 +631,17 @@ def test_audit_weekly_charges_each_done_its_own_cycles_sessions(
     assert (cost["n"], cost["p50"], cost["p85"]) == (2, 1.0, 2.0)
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [["audit", "--json"], ["audit", "--weeks", "2"], ["audit", "--wait-cap", "4h"]],
+)
+def test_weekly_only_flags_without_weekly_are_an_error(
+    argv: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(argv) == 2
+    assert "only apply with --weekly" in capsys.readouterr().err
+
+
 def test_close_reason_is_recorded_in_the_log(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["work", "close-reason", "dr-7", "superseded", "--pr", "41"]) == 0
     (event,) = eventlog.read()

@@ -162,12 +162,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "agent success, rework, $ per Done ticket, review findings",
     )
     audit_p.add_argument(
-        "--weeks", type=int, default=4, help="With --weekly: how many weeks (default: 4)"
+        "--weeks", type=int, default=None, help="With --weekly: how many weeks (default: 4)"
     )
     audit_p.add_argument("--json", action="store_true", help="With --weekly: emit JSON")
     audit_p.add_argument(
         "--wait-cap",
-        default="8h",
+        default=None,
         help="With --weekly: count one session wait as at most this long, e.g. 4h, 1d; "
         "'off' for no cap (default: 8h)",
     )
@@ -358,8 +358,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "attention":
         return _cmd_attention(as_json=bool(args.json))
     if args.command == "audit" and args.weekly:
-        return _cmd_audit_weekly(weeks=args.weeks, as_json=bool(args.json), wait_cap=args.wait_cap)
+        return _cmd_audit_weekly(
+            weeks=4 if args.weeks is None else args.weeks,
+            as_json=bool(args.json),
+            wait_cap=args.wait_cap or "8h",
+        )
     if args.command == "audit":
+        stray = [
+            flag
+            for flag, given in (
+                ("--json", args.json),
+                ("--weeks", args.weeks is not None),
+                ("--wait-cap", args.wait_cap is not None),
+            )
+            if given
+        ]
+        if stray:
+            print(f"ephor: {', '.join(stray)} only apply with --weekly", file=sys.stderr)
+            return 2
         return _cmd_audit(
             ticket=args.ticket,
             since=args.since,
@@ -1053,6 +1069,12 @@ def _cmd_start(
     """
     from ephor import launcher
 
+    if mcp_config and not launch_agent:
+        print(
+            "ephor: --mcp-config is an agent's MCP profile; --no-agent launches no agent",
+            file=sys.stderr,
+        )
+        return 2
     if mcp_config:
         if not launcher.supports_mcp_config(provider):
             print(
