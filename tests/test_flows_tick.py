@@ -699,9 +699,10 @@ SECOND = {"name": "second", "on_enter": "Peer Review", "start": "/second {ticket
 def test_max_awaiting_human_holds_agent_runs_while_the_human_queue_is_full(
     world: World, repo: Path
 ) -> None:
-    config = _config(REVIEW, SECOND, repos={"DR": str(repo)}, max_awaiting_human=3)
+    config = _config(REVIEW, SECOND, repos={"DR": str(repo)}, max_awaiting_human=2)
     _approved_review(world, config)
-    # DR-1.second is still awaiting confirmation: one thing waiting on you.
+    # DR-1.second is still awaiting confirmation, but it was already there
+    # when this run was approved: only the sessions waiting on you hold it.
     second = runs.load("DR-1.second.10-1")
     assert second is not None and second.state is RunState.AWAITING_CONFIRM
     world.sessions = [
@@ -715,7 +716,7 @@ def test_max_awaiting_human_holds_agent_runs_while_the_human_queue_is_full(
     run = runs.load("DR-1.review.10-1")
     assert run is not None
     assert (run.state, run.block_key) == (RunState.BLOCKED, "max_awaiting_human")
-    assert run.reason == "human queue full (3/3)"
+    assert run.reason == "human queue full (2/2)"
     # Blocked, not queued: it ages out on confirm_ttl like any guard's hold.
     assert not runs.is_queued(run)
     assert world.launch.windows == []
@@ -728,6 +729,37 @@ def test_max_awaiting_human_holds_agent_runs_while_the_human_queue_is_full(
     world.tick(config, T0 + timedelta(minutes=4))
     run = runs.load("DR-1.review.10-1")
     assert run is not None and run.state is RunState.LAUNCHED
+
+
+def test_runs_awaiting_confirmation_do_not_hold_a_run_you_approved(
+    world: World, repo: Path
+) -> None:
+    config = _config(REVIEW, SECOND, repos={"DR": str(repo)}, max_awaiting_human=1)
+    _approved_review(world, config)
+    second = runs.load("DR-1.second.10-1")
+    assert second is not None and second.state is RunState.AWAITING_CONFIRM
+    world.tick(config, T0 + timedelta(minutes=2))
+    run = runs.load("DR-1.review.10-1")
+    assert run is not None and run.state is RunState.LAUNCHED
+
+
+def test_a_confirmation_asked_after_the_approval_still_holds_it(world: World, repo: Path) -> None:
+    config = _config(REVIEW, repos={"DR": str(repo)}, max_awaiting_human=1)
+    _baseline(world, config)
+    _move_to_review(world, config, T0 + timedelta(minutes=1))
+    approved, _ = runs.approve("DR-1.review.10-1", now=T0 + timedelta(minutes=1, seconds=30))
+    assert approved is not None
+    runs.pause()
+    # DR-2 arrives in review after the approval and waits for a yes.
+    world.jira.put("DR-2", "Peer Review", "10")
+    world.tick(config, T0 + timedelta(minutes=2))
+    later = runs.load("DR-2.review.10-0")
+    assert later is not None and later.state is RunState.AWAITING_CONFIRM
+    runs.resume()
+    world.tick(config, T0 + timedelta(minutes=3))
+    run = runs.load("DR-1.review.10-1")
+    assert run is not None
+    assert (run.state, run.block_key) == (RunState.BLOCKED, "max_awaiting_human")
 
 
 def test_max_awaiting_human_is_off_by_default(world: World, repo: Path) -> None:

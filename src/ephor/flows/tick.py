@@ -1472,8 +1472,15 @@ def _guard(
         # Before the queue: a run held here is not waiting its turn for a
         # slot, it is waiting for you to clear your own queue, so it is
         # blocked (confirm_ttl) rather than queued (queue_ttl).
+        # Runs that were already awaiting confirmation when you approved
+        # this one do not hold it: you approved it with that queue in front
+        # of you, and counting it would make a yes inert whenever enough
+        # runs await one. Runs that arrived since, and sessions waiting on
+        # you, still do.
         waiting = awaiting_human(
-            context.all_sessions() or [], ledger.runs.values(), exclude=run.run_id
+            context.all_sessions() or [],
+            [r for r in ledger.runs.values() if _asked_since(r, run.approved_at)],
+            exclude=run.run_id,
         )
         if waiting >= limit:
             return "max_awaiting_human", f"human queue full ({waiting}/{limit})"
@@ -1490,6 +1497,17 @@ def _guard(
             f"queued: {active}/{settings.max_active_agents} agent slots busy",
         )
     return _launch_guard(ledger, context, run.ticket)
+
+
+def _asked_since(run: Run, approved_at: str) -> bool:
+    """True unless ``run`` was (re)armed for confirmation before ``approved_at``.
+
+    Unknown stays counted: an unreadable stamp on either side is not proof
+    the run was already in front of you.
+    """
+    approved = runs.parse_iso(approved_at) if approved_at else None
+    asked = runs.parse_iso(run.rearmed_at or run.created_at)
+    return approved is None or asked is None or asked > approved
 
 
 AWAITING_HUMAN_STATUSES = frozenset({AgentStatus.WAITING_PERMISSION, AgentStatus.WAITING_ANSWER})
