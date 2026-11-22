@@ -442,10 +442,16 @@ tmux new-window -d -n attention 'watch -c -n 1800 ephor attention'
    (and per disposition: `fixed`, `dismissed`, `wrong`, `submitted`,
    `edited`, `discarded`) to `$XDG_STATE_HOME/ephor/review-findings.ndjson`
    (`EPHOR_REVIEW_FINDINGS` overrides the path; `ephor doctor` prints it).
-   ephor only reads it, skipping lines it cannot parse. Fixed and
-   dismissed+wrong are shares of the findings that were resolved —
-   dismissed+wrong is the precision proxy — and "submitted as-is" a share
-   of those that reached your pending review.
+   ephor only reads it, skipping lines it cannot parse. Fixed, dismissed
+   and wrong are shares of the findings that were resolved. **wrong ÷
+   resolved is the precision proxy** (the finding was incorrect); dismissed
+   means *valid but not acted on* (out of scope, deferred, declined), so it
+   is shown beside it and never counted against the reviewer. "Submitted
+   as-is" is a share of those that reached your pending review — but
+   nothing writes `submitted` / `edited` yet, so it stays empty until
+   something does. Dispositions the address-comments skills log for human
+   or bot comments have no `finding` line to join; they are listed as
+   **unmatched** per reviewer, not dropped.
 7. **`ephor list`** — script-friendly one-line-per-session status, for
    tmux status-right widgets or shell scripts.
 8. **`ephor doctor`** — checks dependencies and, per agent, whether its

@@ -1564,6 +1564,7 @@ def _cmd_audit_weekly(*, weeks: int, as_json: bool, wait_cap: str = "8h") -> int
             began = weekly.parse_time(item.first_at)
             costs[item.ticket.upper()].append((began, item.equiv_cost_usd))
             unpriced.update(item.unpriced_models)
+    findings_log = review_findings.read()
     report = weekly.compute(
         eventlog.read(),
         now=now,
@@ -1571,8 +1572,9 @@ def _cmd_audit_weekly(*, weeks: int, as_json: bool, wait_cap: str = "8h") -> int
         board=settings,
         work_sessions=work,
         session_costs=dict(costs),
-        findings=review_findings.read().findings,
+        findings=findings_log.findings,
         wait_cap_sec=cap,
+        unmatched=findings_log.unmatched,
     )
     if unpriced:
         report.notes.append(f"tokens counted but not priced for: {', '.join(sorted(unpriced))}")
@@ -1612,8 +1614,8 @@ def _fmt_findings(item: FindingStats) -> str:
     if not item.findings:
         return "[dim]—[/dim]"
     fixed = f"{item.fixed_rate * 100:.0f}%" if item.fixed_rate is not None else "—"
-    rejected = f"{item.rejected_rate * 100:.0f}%" if item.rejected_rate is not None else "—"
-    return f"{item.findings} · fixed {fixed} · dism+wrong {rejected} [dim](n={item.resolved})[/dim]"
+    wrong = f"{item.wrong_rate * 100:.0f}%" if item.wrong_rate is not None else "—"
+    return f"{item.findings} · fixed {fixed} · wrong {wrong} [dim](n={item.resolved})[/dim]"
 
 
 def _print_weekly(report: WeeklyReport) -> None:
@@ -1680,17 +1682,27 @@ def _print_weekly(report: WeeklyReport) -> None:
         console.print()
         console.print(f"[bold]review findings {title}[/bold]")
         grid = Table(show_header=True, header_style="bold", box=None, pad_edge=False)
-        for column in ("", "findings", "fixed", "dismissed+wrong", "submitted as-is"):
-            grid.add_column(column, no_wrap=True)
+        headers = ("", "findings", "fixed", "dismissed", "wrong (precision)", "submitted as-is")
+        for header in headers:
+            grid.add_column(header, no_wrap=True)
         for name, item in groups.items():
             grid.add_row(
                 f"  {name}",
                 f"{item.findings} [dim]({item.blocking} blocking)[/dim]",
                 _fmt_rate(item.fixed_rate, item.fixed, item.resolved),
-                _fmt_rate(item.rejected_rate, item.dismissed + item.wrong, item.resolved),
+                _fmt_rate(item.dismissed_rate, item.dismissed, item.resolved),
+                _fmt_rate(item.wrong_rate, item.wrong, item.resolved),
                 _fmt_rate(item.submitted_unchanged_rate, item.submitted, item.gated),
             )
         console.print(grid)
+    if report.unmatched:
+        console.print()
+        console.print(
+            "[bold]unmatched review dispositions[/bold] [dim]no finding line to join "
+            "(human / bot comments)[/dim]"
+        )
+        for name, count in report.unmatched.items():
+            console.print(f"  {name:<32} {count}")
     console.print()
     console.print("[dim]$ is equivalent API cost at list price — not a bill.[/dim]")
     for note in report.notes:

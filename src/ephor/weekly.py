@@ -52,7 +52,15 @@ from typing import Any
 
 from ephor import eventlog, jira_api
 from ephor.board import BoardSettings
-from ephor.review_findings import Finding, FindingStats, by_label, by_reviewer, finding_time, stats
+from ephor.review_findings import (
+    Finding,
+    FindingStats,
+    Unmatched,
+    by_label,
+    by_reviewer,
+    finding_time,
+    stats,
+)
 
 # Why a PR closed without merging. Most closed agent PRs did not fail on the
 # agent's output: they were the wrong approach, superseded or abandoned —
@@ -632,6 +640,8 @@ class Report:
     notes: list[str]
     waits_capped: int = 0
     wait_cap_sec: float | None = None
+    # Dispositions in the window with no finding line, per reviewer · model.
+    unmatched: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -642,6 +652,7 @@ class Report:
             "review_findings": {
                 "by_reviewer": {k: v.to_dict() for k, v in self.reviewers.items()},
                 "by_label": {k: v.to_dict() for k, v in self.labels.items()},
+                "unmatched_dispositions": dict(self.unmatched),
             },
             "waits_capped": {"n": self.waits_capped, "cap_sec": self.wait_cap_sec},
             "notes": list(self.notes),
@@ -659,6 +670,7 @@ def compute(
     session_costs: Mapping[str, Sequence[SessionCost]] | None = None,
     findings: Iterable[Finding] = (),
     wait_cap_sec: float | None = DEFAULT_WAIT_CAP_SEC,
+    unmatched: Iterable[Unmatched] = (),
 ) -> Report:
     """Fold the tape (and the cost and findings joined to it) into ``weeks`` ISO weeks.
 
@@ -790,6 +802,12 @@ def compute(
     for week in table:
         week.findings = stats(per_week.get(week.label, []))
     total.findings = stats(in_window)
+    orphans: dict[str, int] = {}
+    for loose in unmatched:
+        when = parse_time(loose.ts)
+        if when is not None and bucket(when) is not None:
+            orphans[loose.reviewer_model] = orphans.get(loose.reviewer_model, 0) + 1
+    orphans = dict(sorted(orphans.items(), key=lambda kv: (-kv[1], kv[0])))
 
     if total.estimated_start:
         notes.append(
@@ -835,6 +853,16 @@ def compute(
             )
     if undated:
         notes.append(f"{undated} review finding(s) with an unreadable ts were left out")
+    if orphans:
+        notes.append(
+            f"{sum(orphans.values())} review disposition(s) have no finding line (human or bot "
+            "comments the address skills logged): unmatched, in no rate"
+        )
+    if total.findings.findings and not total.findings.gated:
+        notes.append(
+            "no submitted/edited dispositions: nothing writes them yet, so 'submitted as-is' "
+            "is empty"
+        )
     return Report(
         weeks=table,
         total=total,
@@ -845,4 +873,5 @@ def compute(
         notes=notes,
         waits_capped=capped,
         wait_cap_sec=wait_cap_sec or None,
+        unmatched=orphans,
     )

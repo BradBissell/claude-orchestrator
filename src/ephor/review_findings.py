@@ -21,13 +21,21 @@ file; it is a reader of somebody else's tape, which shapes everything here:
   ``discarded`` — what happened to it in the pending review the human
   submits). One finding often has both, so each is tracked on its own, the
   latest of each kind winning.
-* **Rates carry their denominators.** ``fixed`` and ``dismissed + wrong`` are
-  shares of the findings that were *resolved*, and ``submitted unchanged`` a
-  share of those that reached the gate; a finding with no disposition yet is
-  pending, not a vote either way. ``dismissed + wrong`` is the precision
-  proxy: what share of what a reviewer said turned out not to be worth
-  saying. Every rate is reported with its ``n``, because a 0% from two
-  findings is not a 0% from two hundred.
+* **Rates carry their denominators.** ``fixed``, ``dismissed`` and ``wrong``
+  are shares of the findings that were *resolved*, and ``submitted
+  unchanged`` a share of those that reached the gate; a finding with no
+  disposition yet is pending, not a vote either way. ``wrong`` alone is the
+  precision proxy (lower is better): the share of what a reviewer said that
+  was incorrect. ``dismissed`` is not — the writers' contract defines it as
+  *valid but not acted on* (out of scope, deferred, declined) — so it is
+  reported beside it, never folded in. Every rate is reported with its
+  ``n``, because a 0% from two findings is not a 0% from two hundred.
+* **Known gaps.** Nothing writes ``submitted`` or ``edited`` yet (the
+  contract reserves them for ephor or a human), so "submitted as-is" stays
+  empty until something does. The address-comments skills log dispositions
+  for human and bot review comments that never had a ``finding`` line;
+  those cannot be joined to a finding and are kept as *unmatched*
+  (:attr:`FindingsLog.unmatched`), counted per reviewer, not dropped.
 
 The line contract (one JSON object per line)::
 
@@ -100,13 +108,34 @@ class Finding:
 
 
 @dataclass(frozen=True)
+class Unmatched:
+    """A disposition no finding line can be joined to (typically a human's or bot's comment)."""
+
+    ts: str = ""
+    reviewer: str = ""
+    model: str = ""
+    disposition: str = ""
+
+    @property
+    def reviewer_model(self) -> str:
+        who = self.reviewer or "?"
+        return f"{who} · {self.model}" if self.model else who
+
+
+@dataclass(frozen=True)
 class FindingsLog:
     """Everything the file holds, and how much of it could not be read."""
 
     findings: tuple[Finding, ...] = ()
     malformed: int = 0  # lines that were not a usable JSON object
-    orphans: int = 0  # dispositions for a finding the file never introduced
+    # Dispositions for a finding the file never introduced (or names
+    # ambiguously): kept, not dropped, so a report can count them.
+    unmatched: tuple[Unmatched, ...] = ()
     exists: bool = False
+
+    @property
+    def orphans(self) -> int:
+        return len(self.unmatched)
 
 
 def _text(value: object) -> str:
@@ -175,13 +204,20 @@ def read(path: Path | None = None) -> FindingsLog:
             pending.append(data)
         # Any other event is a newer writer's business, not an error.
 
-    orphans = 0
+    unmatched: list[Unmatched] = []
     for data in pending:
         key = _key(data)
         if key not in found:
             candidates = by_id.get(key[2], [])
             if len(candidates) != 1:
-                orphans += 1
+                unmatched.append(
+                    Unmatched(
+                        ts=_text(data.get("ts")),
+                        reviewer=_text(data.get("reviewer")),
+                        model=_text(data.get("model")),
+                        disposition=_text(data.get("disposition")).lower(),
+                    )
+                )
                 continue
             key = candidates[0]
         what = _text(data.get("disposition")).lower()
@@ -194,7 +230,10 @@ def read(path: Path | None = None) -> FindingsLog:
         else:
             malformed += 1
     return FindingsLog(
-        findings=tuple(found.values()), malformed=malformed, orphans=orphans, exists=True
+        findings=tuple(found.values()),
+        malformed=malformed,
+        unmatched=tuple(unmatched),
+        exists=True,
     )
 
 
@@ -224,9 +263,14 @@ class FindingStats:
         return self.fixed / self.resolved if self.resolved else None
 
     @property
-    def rejected_rate(self) -> float | None:
-        """(dismissed + wrong) / resolved — the precision proxy (lower is better)."""
-        return (self.dismissed + self.wrong) / self.resolved if self.resolved else None
+    def wrong_rate(self) -> float | None:
+        """wrong / resolved — the precision proxy (lower is better)."""
+        return self.wrong / self.resolved if self.resolved else None
+
+    @property
+    def dismissed_rate(self) -> float | None:
+        """dismissed / resolved — valid findings nobody acted on (not a precision figure)."""
+        return self.dismissed / self.resolved if self.resolved else None
 
     @property
     def submitted_unchanged_rate(self) -> float | None:
@@ -245,7 +289,8 @@ class FindingStats:
             "resolved": self.resolved,
             "gated": self.gated,
             "fixed_rate": self.fixed_rate,
-            "dismissed_or_wrong_rate": self.rejected_rate,
+            "wrong_rate": self.wrong_rate,
+            "dismissed_rate": self.dismissed_rate,
             "submitted_unchanged_rate": self.submitted_unchanged_rate,
         }
 
@@ -299,6 +344,6 @@ def describe(log: FindingsLog | None = None) -> str:
     if current.malformed:
         extra.append(f"{current.malformed} unreadable line(s)")
     if current.orphans:
-        extra.append(f"{current.orphans} disposition(s) without a finding")
+        extra.append(f"{current.orphans} unmatched disposition(s) (no finding line)")
     tail = f"; {', '.join(extra)}" if extra else ""
     return f"{path} ({len(current.findings)} finding(s){tail})"

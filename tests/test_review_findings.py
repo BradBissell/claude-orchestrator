@@ -116,14 +116,35 @@ def test_stats_keep_their_denominators() -> None:
     security = reviewers["security · claude-opus-5"]
     assert (security.findings, security.blocking, security.resolved, security.gated) == (3, 1, 3, 2)
     assert security.fixed_rate == pytest.approx(1 / 3)
-    assert security.rejected_rate == pytest.approx(2 / 3)
+    # Precision is wrong alone: dismissed means valid but not acted on.
+    assert security.wrong_rate == pytest.approx(1 / 3)
+    assert security.dismissed_rate == pytest.approx(1 / 3)
     assert security.submitted_unchanged_rate == pytest.approx(1 / 2)
     style = reviewers["style · claude-haiku-4-5"]
     # Nothing resolved yet: pending, not 0%.
-    assert style.findings == 1 and style.fixed_rate is None and style.rejected_rate is None
+    assert style.findings == 1 and style.fixed_rate is None and style.wrong_rate is None
     labels = rf.by_label(findings)
     assert list(labels) == ["issue", "nit"]
-    assert labels["issue"].to_dict()["dismissed_or_wrong_rate"] == pytest.approx(2 / 3)
+    assert labels["issue"].to_dict()["wrong_rate"] == pytest.approx(1 / 3)
+    assert labels["issue"].to_dict()["dismissed_rate"] == pytest.approx(1 / 3)
+
+
+def test_a_disposition_for_a_human_comment_is_kept_as_unmatched() -> None:
+    _write(
+        _line(finding_id="a"),
+        _line(
+            finding_id="h1",
+            event="disposition",
+            disposition="fixed",
+            reviewer="octocat",
+            model="human",
+            ts="2026-11-17T10:00:00Z",
+        ),
+    )
+    log = rf.read()
+    assert log.orphans == 1
+    (loose,) = log.unmatched
+    assert (loose.reviewer_model, loose.disposition) == ("octocat · human", "fixed")
 
 
 def test_doctor_names_the_findings_file(capsys: pytest.CaptureFixture[str]) -> None:

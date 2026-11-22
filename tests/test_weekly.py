@@ -473,6 +473,23 @@ def test_a_wait_that_ends_with_the_session_dying_is_not_a_wait() -> None:
     assert weekly.session_waits(events, {"s1": "DR-1", "s2": "DR-1"}, NOW) == []
 
 
+def test_unmatched_dispositions_are_counted_not_dropped() -> None:
+    from ephor.review_findings import Unmatched
+
+    report = _report(
+        unmatched=[
+            Unmatched(ts=_at(17), reviewer="octocat", model="human", disposition="fixed"),
+            Unmatched(ts=_at(17), reviewer="octocat", model="human", disposition="wrong"),
+            Unmatched(ts="2026-01-01T00:00:00Z", reviewer="bot", disposition="fixed"),
+        ]
+    )
+    assert report.unmatched == {"octocat · human": 2}
+    assert report.to_dict()["review_findings"]["unmatched_dispositions"] == {"octocat · human": 2}
+    assert any("2 review disposition(s) have no finding line" in n for n in report.notes)
+    # Nothing writes submitted/edited yet, and the report says so.
+    assert any("nothing writes them yet" in n for n in report.notes)
+
+
 # --- the CLI ---------------------------------------------------------------------
 
 
