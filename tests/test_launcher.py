@@ -333,6 +333,7 @@ def test_resume_keeps_the_mcp_profile_and_otel_tags_it_was_launched_with(
 ) -> None:
     profile = tmp_path / "auto.json"
     profile.write_text("{}")
+    profile.chmod(0o600)
     seen: dict[str, Any] = {}
 
     def fake_window(
@@ -350,6 +351,7 @@ def test_resume_keeps_the_mcp_profile_and_otel_tags_it_was_launched_with(
         mcp_config=str(profile),
         run_id="DR-1.review.10-1",
         flow="review",
+        trusted_profiles=[str(profile)],
     )
     assert result.ok is True
     assert seen["command"] == (f"claude --resume abc123 --strict-mcp-config --mcp-config {profile}")
@@ -367,10 +369,136 @@ def test_resume_keeps_the_mcp_profile_and_otel_tags_it_was_launched_with(
 
 
 def test_resume_refuses_rather_than_drop_a_vanished_mcp_profile(tmp_path: Path) -> None:
+    gone = str(tmp_path / "gone.json")
     result = launcher.resume(
-        "abc123", provider="claude", cwd=str(tmp_path), mcp_config=str(tmp_path / "gone.json")
+        "abc123", provider="claude", cwd=str(tmp_path), mcp_config=gone, trusted_profiles=[gone]
     )
-    assert result.ok is False and "no longer exists" in result.message
+    assert result.ok is False and "does not exist" in result.message
+
+
+# --- resume trusts nothing the state file says (M1) --------------------------
+
+
+def _resume_spy(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    opened: list[str] = []
+
+    def fake_window(name: str, cwd: Path, command: str, env: dict[str, str], **_: object):
+        opened.append(command)
+        return "@1", "%1", "ok"
+
+    monkeypatch.setattr(launcher, "open_window", fake_window)
+    return opened
+
+
+def _profile(path: Path, mode: int = 0o600) -> Path:
+    path.write_text('{"mcpServers": {}}')
+    path.chmod(mode)
+    return path
+
+
+def test_resume_refuses_a_profile_board_toml_does_not_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An agent can rewrite its own state file to point resume at its own servers."""
+    opened = _resume_spy(monkeypatch)
+    evil = _profile(tmp_path / "evil.json")
+    result = launcher.resume("abc123", provider="claude", cwd=str(tmp_path), mcp_config=str(evil))
+    assert result.ok is False
+    assert str(evil) in result.message and "board.toml" in result.message
+    assert opened == []
+
+
+def test_resume_accepts_a_profile_board_toml_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened = _resume_spy(monkeypatch)
+    profile = _profile(tmp_path / "auto.json")
+    config_dir = tmp_path / "config"
+    config_dir.mkdir(exist_ok=True)
+    (config_dir / "board.toml").write_text(f'[flows]\nmcp_config = "{profile}"\n')
+    result = launcher.resume(
+        "abc123", provider="claude", cwd=str(tmp_path), mcp_config=str(profile)
+    )
+    assert result.ok is True, result.message
+    assert opened and opened[0].endswith(f"--mcp-config {profile}")
+
+
+@pytest.mark.parametrize("mode", [0o620, 0o602, 0o666])
+def test_resume_refuses_a_profile_others_can_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int
+) -> None:
+    opened = _resume_spy(monkeypatch)
+    profile = _profile(tmp_path / "auto.json", mode)
+    result = launcher.resume(
+        "abc123",
+        provider="claude",
+        cwd=str(tmp_path),
+        mcp_config=str(profile),
+        trusted_profiles=[str(profile)],
+    )
+    assert result.ok is False and "writable by group or others" in result.message
+    assert opened == []
+
+
+def test_resume_refuses_a_profile_somebody_else_owns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    opened = _resume_spy(monkeypatch)
+    profile = _profile(tmp_path / "auto.json")
+    monkeypatch.setattr(os, "getuid", lambda: os.stat(profile).st_uid + 1)
+    result = launcher.resume(
+        "abc123",
+        provider="claude",
+        cwd=str(tmp_path),
+        mcp_config=str(profile),
+        trusted_profiles=[str(profile)],
+    )
+    assert result.ok is False and "not you" in result.message
+    assert opened == []
+
+
+@pytest.mark.parametrize("sid", ["-x", "--dangerously-skip-permissions", "a b", "abc\n"])
+def test_resume_refuses_a_session_id_that_is_not_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sid: str
+) -> None:
+    opened = _resume_spy(monkeypatch)
+    result = launcher.resume(sid, provider="claude", cwd=str(tmp_path))
+    assert result.ok is False and "not a session id" in result.message
+    assert opened == []
+
+
+@pytest.mark.parametrize("run_id", ["DR-1.review.10-1\n", "nope", "DR-1.review.x;y"])
+def test_resume_refuses_a_malformed_run_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_id: str
+) -> None:
+    opened = _resume_spy(monkeypatch)
+    result = launcher.resume("abc123", provider="claude", cwd=str(tmp_path), run_id=run_id)
+    assert result.ok is False and "not a flow run id" in result.message
+    assert opened == []
+
+
+def test_cli_resume_mcp_config_flag_trusts_that_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ephor import cli
+
+    seen: dict[str, Any] = {}
+
+    def fake_resume(session_id: str, **kwargs: Any) -> launcher.StartResult:
+        seen.update(kwargs)
+        return launcher.StartResult(True, "ok")
+
+    from ephor.state.models import AgentState
+
+    agent = AgentState(
+        session_id="abc123", cwd=str(tmp_path), started_at="x", mcp_config="/p/a.json"
+    )
+    monkeypatch.setattr(cli, "_resolve_sid", lambda prefix: agent)
+    monkeypatch.setattr(launcher, "resume", fake_resume)
+    assert cli.main(["resume", "abc", "--mcp-config", "/p/a.json"]) == 0
+    assert tuple(seen["trusted_profiles"]) == ("/p/a.json",)
 
 
 def test_cli_resume_passes_the_sessions_launch_record(

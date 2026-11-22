@@ -202,7 +202,7 @@ which repo to ask `gh` about.
 | `queue_ttl` | `"3d"` | How long an approved agent run may wait in the queue for a slot before it expires (`queued past queue_ttl`). Used instead of `confirm_ttl` while the run is queued. |
 | `pr_interval` | `"5m"` | Minimum spacing between rounds of `gh` lookups for `on_pr` rules. |
 | `settle` | `"10m"` | How long a session must be continuously idle for `on_session = "idle"`. |
-| `mcp_config` | `""` | A Claude Code MCP profile (an `--mcp-config` JSON file, absolute or `~`) for every `start =` flow that doesn't set its own. The agent is launched with `--strict-mcp-config --mcp-config <path>` and `ENABLE_CLAUDEAI_MCP_SERVERS=false`, so the profile is its *only* source of MCP servers. Claude only: other providers ignore it, and `ephor flows check` warns. Like a flow's own `mcp_config`, it is part of what every flow inheriting it runs: editing it expires their pending runs. |
+| `mcp_config` | `""` | A Claude Code MCP profile (an `--mcp-config` JSON file, absolute or `~`) for every `start =` flow that doesn't set its own. The agent is launched with `--strict-mcp-config --mcp-config <path>` and `ENABLE_CLAUDEAI_MCP_SERVERS=false`, so the profile is its *only* source of MCP servers. Claude only: other providers ignore it, and `ephor flows check` warns. Like a flow's own `mcp_config`, it is part of what every flow inheriting it runs: editing it — the setting or the file's contents — expires their pending runs. The file must be yours and not writable by group or others (`chmod 600`), or the run fails at launch. |
 
 Durations are `"90s"`, `"30m"`, `"1h30m"`, `"2d"`, or a number of seconds.
 
@@ -320,7 +320,7 @@ in. Its environment includes:
 | Variable | Value |
 |---|---|
 | `EPHOR_FLOW_RUN` | The run id, e.g. `DR-8222.review.10-3` |
-| `EPHOR_FLOW`, `EPHOR_MCP_CONFIG` | `start =` only: the flow's name and the MCP profile it launched with (if any). The hook keeps them, with `EPHOR_FLOW_RUN`, in the session's state file, so `ephor resume` reopens the agent on the same profile and OTel tags. |
+| `EPHOR_FLOW`, `EPHOR_MCP_CONFIG` | `start =` only: the flow's name and the MCP profile it launched with (if any). The hook keeps them, with `EPHOR_FLOW_RUN`, in the session's state file, so `ephor resume` reopens the agent on the same profile and OTel tags. The agent can write its own state file, so resume replays a profile only when `board.toml` names it now (or `ephor resume --mcp-config PATH` does), it is yours and nobody else can write it; otherwise it refuses and shows the path. |
 | `EPHOR_FLOW_PAYLOAD` | Path to a 0600 JSON file describing the event (below) |
 | `EPHOR_TICKET` | The ticket key. Agent sessions pick this up, so the dashboard binds them to the ticket. |
 | `OTEL_RESOURCE_ATTRIBUTES` | `start =` only: the inherited value plus `ephor.ticket`, `ephor.run_id` and `ephor.flow`, so an agent with OpenTelemetry enabled reports its usage by ticket and run (see the README's *Cost by ticket*). ephor never enables telemetry itself. |

@@ -54,6 +54,7 @@ def test_start_mcp_config_must_exist_and_is_claude_only(
 
     profile = tmp_path / "auto.json"
     profile.write_text("{}")
+    profile.chmod(0o600)
     assert main(["start", "DR-1", "--mcp-config", str(profile)]) == 0
     assert seen["mcp_config"] == str(profile.resolve())
 

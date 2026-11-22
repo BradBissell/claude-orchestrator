@@ -407,6 +407,7 @@ def _agent_rule(**extra: Any) -> FlowRule:
 def test_an_agent_flow_carries_its_run_for_otel_and_its_mcp_profile(tmp_path: Path) -> None:
     profile = tmp_path / "auto.json"
     profile.write_text("{}")
+    profile.chmod(0o600)
     calls: list[dict[str, Any]] = []
     outcome = runners.launch(
         RUN,
@@ -439,6 +440,25 @@ def test_a_missing_mcp_profile_fails_the_run_rather_than_widening_it(tmp_path: P
     )
     assert not outcome.ok and outcome.fatal
     assert "does not exist" in outcome.message
+    assert calls == []
+
+
+def test_a_profile_others_can_write_fails_the_run_at_dispatch(tmp_path: Path) -> None:
+    profile = tmp_path / "auto.json"
+    profile.write_text("{}")
+    profile.chmod(0o664)
+    calls: list[dict[str, Any]] = []
+    outcome = runners.launch(
+        RUN,
+        _agent_rule(mcp_config=str(profile)),
+        repo=tmp_path,
+        repo_is_worktree=False,
+        payload=tmp_path / "p.json",
+        settings=FlowSettings(),
+        launchers=runners.Launchers(open_window=_fake_window(calls)),
+    )
+    assert not outcome.ok and outcome.fatal
+    assert "writable by group or others" in outcome.message
     assert calls == []
 
 

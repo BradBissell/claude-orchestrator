@@ -28,7 +28,6 @@ import sys
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
 
 from ephor import board, jira_api, work_items
 from ephor.constants import AgentStatus
@@ -631,13 +630,17 @@ def cmd_check() -> int:
 
 
 def mcp_config_problems(config: board.BoardConfig) -> list[str]:
-    """Each ``mcp_config`` a claude flow would launch with that is not a file.
+    """Each ``mcp_config`` a claude flow would launch with that it may not use.
+
+    Missing, not a regular file, not yours, or writable by others
+    (:func:`ephor.profiles.file_problem`).
 
     An error in ``flows check`` (the run would fail at launch: ephor never
     falls back to the agent's full set of MCP servers), a warning in
     ``ephor doctor``. Not a board.toml error, because a profile created
     after the board must not invalidate the board in between.
     """
+    from ephor import profiles
     from ephor.launcher import supports_mcp_config
 
     found: list[str] = []
@@ -645,10 +648,10 @@ def mcp_config_problems(config: board.BoardConfig) -> list[str]:
         path = board.effective_mcp_config(rule, config.flows)
         if not path or not supports_mcp_config(rule.provider):
             continue
-        if not Path(path).expanduser().is_file():
+        problem = profiles.file_problem(path)
+        if problem:
             found.append(
-                f"[[flow]] {rule.name}: mcp_config {path} does not exist — "
-                "its runs would fail at launch"
+                f"[[flow]] {rule.name}: mcp_config {problem} — its runs would fail at launch"
             )
     return found
 

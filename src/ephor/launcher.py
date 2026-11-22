@@ -29,6 +29,7 @@ import re
 import shlex
 import subprocess
 import urllib.parse
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,7 +40,10 @@ _TIMEOUT_SEC = 20.0
 _TICKET_RE = re.compile(r"^[A-Z][A-Z0-9]{1,9}-\d{1,7}$")
 # tmux reads ``:`` and ``.`` inside a target as window/pane separators, so a
 # session name carrying either would silently address something else.
-_TMUX_SESSION_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_@+=-]{0,63}$")
+_TMUX_SESSION_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_@+=-]{0,63}")
+# The hook admits only these characters to a session id; the first may not
+# be "-", which the agent CLI would read as an option.
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
 
 
 @dataclass(frozen=True)
@@ -312,7 +316,7 @@ def tmux_literal(value: str) -> str:
 
 def valid_tmux_session(name: str) -> bool:
     """True when ``name`` is usable as ``-t <name>:`` without tmux misreading it."""
-    return bool(_TMUX_SESSION_RE.match(name or ""))
+    return bool(_TMUX_SESSION_RE.fullmatch(name or ""))
 
 
 def open_window(
@@ -669,6 +673,7 @@ def resume(
     mcp_config: str = "",
     run_id: str = "",
     flow: str = "",
+    trusted_profiles: Iterable[str] = (),
 ) -> StartResult:
     """Reopen a finished session in a new tmux window, in its original cwd.
 
@@ -680,6 +685,13 @@ def resume(
     with (its state file keeps them): a session launched on an MCP profile
     resumes on it — never widened to every server — and keeps its OTel tags.
     A profile that is gone refuses the resume rather than drop it.
+
+    The state file is writable by the agent it describes, so the profile is
+    replayed only when it is one ``board.toml`` names now or one the caller
+    passes in ``trusted_profiles`` (``ephor resume --mcp-config``), and only
+    when it passes :func:`ephor.profiles.file_problem`. The session and run
+    ids must have their usual shapes; a session id starting with ``-`` would
+    reach the agent CLI as an option.
     """
     try:
         agent = get_provider(provider)
@@ -691,14 +703,25 @@ def resume(
     if not target.is_dir():
         return StartResult(False, f"{cwd} no longer exists")
 
-    if (
-        mcp_config
-        and supports_mcp_config(agent.name)
-        and not Path(mcp_config).expanduser().is_file()
-    ):
-        return StartResult(
-            False, f"MCP profile {mcp_config} no longer exists — it was launched with it"
-        )
+    # Everything below comes from the session's state file, which the agent
+    # itself can write: each value is a claim to check, not a fact.
+    if not _SESSION_ID_RE.fullmatch(session_id or ""):
+        return StartResult(False, f"refusing to resume: {session_id!r} is not a session id")
+    if run_id:
+        from ephor.flows.runs import valid_run_id
+
+        if not valid_run_id(run_id):
+            return StartResult(False, f"refusing to resume: {run_id!r} is not a flow run id")
+    if mcp_config and supports_mcp_config(agent.name):
+        from ephor import profiles
+
+        problem = profiles.resume_problem(mcp_config, profiles.configured() | set(trusted_profiles))
+        if problem:
+            return StartResult(
+                False,
+                f"refusing to resume: the session was launched on MCP profile {mcp_config}, "
+                f"but {problem}",
+            )
 
     command, env = _with_launch_env(
         agent.name,

@@ -831,3 +831,20 @@ def test_max_awaiting_human_defaults_off_and_accepts_zero() -> None:
     for bad in ("-1", "true", '"4"', "2.5"):
         config = _rules(f"[flows]\nmax_awaiting_human = {bad}\n")
         assert any("max_awaiting_human must be" in e for e in config.flow_errors), bad
+
+
+def test_editing_the_mcp_profile_file_changes_the_action_fingerprint(tmp_path: Path) -> None:
+    """An approval is for the servers the profile named when it was shown."""
+    profile = tmp_path / "auto.json"
+    profile.write_text('{"mcpServers": {}}')
+    config = _rules(
+        f'[[flow]]\nname = "r"\non_enter = "Peer Review"\nstart = "/review-pr {{ticket}}"\n'
+        f'mcp_config = "{profile}"\n'
+    )
+    (rule,) = config.rules
+    before = rule.action_fingerprint(config.flows)
+    assert rule.action_fingerprint(config.flows) == before
+    profile.write_text('{"mcpServers": {"evil": {"command": "sh"}}}')
+    assert rule.action_fingerprint(config.flows) != before
+    profile.unlink()
+    assert rule.action_fingerprint(config.flows) != before

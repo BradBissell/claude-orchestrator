@@ -128,6 +128,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "resume", help="Reopen a finished session in a new tmux window, in its original cwd"
     )
     resume_p.add_argument("sid", help="Session id (a unique prefix is enough)")
+    resume_p.add_argument(
+        "--mcp-config",
+        default="",
+        metavar="PATH",
+        help="Trust this MCP profile when the session recorded it "
+        "(board.toml's profiles are always trusted)",
+    )
 
     log_p = subparsers.add_parser("log", help="Replay logged session and work events")
     log_p.add_argument("ticket", nargs="?", default=None, help="Only this ticket's events")
@@ -343,7 +350,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             mcp_config=args.mcp_config,
         )
     if args.command == "resume":
-        return _cmd_resume(args.sid)
+        return _cmd_resume(args.sid, mcp_config=args.mcp_config)
     if args.command == "log":
         return _cmd_log(
             ticket=args.ticket,
@@ -1066,8 +1073,9 @@ def _cmd_start(
     ``--mcp-config`` must name a file that exists: an agent meant to run
     with a narrow MCP profile must not quietly start with every server
     instead. For a provider other than claude it is ignored, with a warning.
+    It must also be yours and writable by nobody else (see :mod:`ephor.profiles`).
     """
-    from ephor import launcher
+    from ephor import launcher, profiles
 
     if mcp_config and not launch_agent:
         print(
@@ -1083,8 +1091,8 @@ def _cmd_start(
                 file=sys.stderr,
             )
             mcp_config = ""
-        elif not Path(mcp_config).expanduser().is_file():
-            print(f"ephor: --mcp-config {mcp_config} does not exist", file=sys.stderr)
+        elif problem := profiles.file_problem(mcp_config):
+            print(f"ephor: --mcp-config {problem}", file=sys.stderr)
             return 1
         else:
             mcp_config = str(Path(mcp_config).expanduser().resolve())
@@ -1125,8 +1133,13 @@ def _resolve_sid(prefix: str) -> AgentState | None:
     return None
 
 
-def _cmd_resume(prefix: str) -> int:
-    """Reopen a session in a fresh tmux window."""
+def _cmd_resume(prefix: str, *, mcp_config: str = "") -> int:
+    """Reopen a session in a fresh tmux window.
+
+    ``mcp_config`` trusts one more MCP profile than board.toml names, for a
+    session launched with ``ephor start --mcp-config``: the profile recorded
+    in a state file is replayed only when it is one of those.
+    """
     from ephor import jira, launcher
 
     agent = _resolve_sid(prefix)
@@ -1141,6 +1154,7 @@ def _cmd_resume(prefix: str) -> int:
         mcp_config=agent.mcp_config,
         run_id=agent.flow_run,
         flow=agent.flow,
+        trusted_profiles=(mcp_config,) if mcp_config else (),
     )
     print(f"ephor: {result.message}", file=sys.stdout if result.ok else sys.stderr)
     return 0 if result.ok else 1

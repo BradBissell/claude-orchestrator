@@ -224,6 +224,7 @@ def test_check_fails_on_a_missing_mcp_profile(
 ) -> None:
     present = tmp_path / "present.json"
     present.write_text("{}")
+    present.chmod(0o600)
     _write_board(
         _BOARD
         + f'''

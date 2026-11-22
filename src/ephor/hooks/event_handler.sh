@@ -92,9 +92,11 @@ command -v jq >/dev/null 2>&1 || ephor_exit_open
 SESSION_ID="$(printf '%s' "$INPUT_JSON" | jq -r '.session_id // .sessionId // .conversationId // empty')"
 [ -z "$SESSION_ID" ] && ephor_exit_open
 
-# Defensive: anchor session_id to safe characters before path use.
+# Defensive: anchor session_id to safe characters before path use. A leading
+# "-" is refused too: `ephor resume` hands the id to the agent CLI, which would
+# read it as an option.
 case "$SESSION_ID" in
-  *[!a-zA-Z0-9_-]*) ephor_exit_open ;;
+  -*|*[!a-zA-Z0-9_-]*) ephor_exit_open ;;
 esac
 
 # event name: `.hook_event_name` or grok build / cursor `.hookEventName`. Grok

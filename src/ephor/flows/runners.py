@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from ephor import eventlog, launcher
+from ephor import eventlog, launcher, profiles
 from ephor.board import FlowRule, FlowSettings, effective_mcp_config
 from ephor.flows.runs import Run, exit_path, exit_tmp_path, log_path, valid_run_id
 from ephor.launcher import StartResult
@@ -243,16 +243,15 @@ def _launch_agent(
     if repo is None:
         return LaunchOutcome(False, "no repo")
     mcp_config = effective_mcp_config(rule, settings)
-    if (
-        mcp_config
-        and launcher.supports_mcp_config(rule.provider)
-        and not Path(mcp_config).expanduser().is_file()
-    ):
+    if mcp_config and launcher.supports_mcp_config(rule.provider):
         # Never a fall back to the agent's full set of MCP servers: the
         # profile is what this flow was approved to run with. Retrying
-        # cannot conjure the file, so the run fails at once (fix it, then
-        # `ephor flows retry`).
-        return LaunchOutcome(False, f"mcp_config {mcp_config} does not exist", fatal=True)
+        # cannot conjure the file, nor make one somebody else can write safe
+        # to trust, so the run fails at once (fix it, then `ephor flows
+        # retry`).
+        problem = profiles.file_problem(mcp_config)
+        if problem:
+            return LaunchOutcome(False, f"mcp_config {problem}", fatal=True)
     name = window_name(run.ticket, run.flow)
     extra = flow_env(run, payload)
 

@@ -318,8 +318,12 @@ class FlowRule:
         auto ``command =`` run must never come out the other side of an edit
         as an unconfirmed agent launch. ``flows`` supplies the defaults the
         rule launches with: the MCP profile is the effective one, so editing
-        ``[flows] mcp_config`` expires the pending runs that inherit it.
+        ``[flows] mcp_config`` expires the pending runs that inherit it — and
+        so does editing the profile file itself, whose content hash is part
+        of the fingerprint.
         """
+        from ephor import profiles
+
         mcp_config = effective_mcp_config(self, flows)
         canonical = json.dumps(
             ["start" if self.launches_agent else "command", self.template, self.provider]
@@ -328,7 +332,13 @@ class FlowRule:
             # Only when set, like repo: a rule that launches without one
             # keeps its old fingerprint, and its pending runs stay valid
             # across the upgrade.
-            + ([["mcp_config", mcp_config]] if mcp_config else []),
+            # With the file's contents: an approval is for the servers the
+            # profile named when it was shown, not whatever it says later.
+            + (
+                [["mcp_config", mcp_config, profiles.content_hash(mcp_config)]]
+                if mcp_config
+                else []
+            ),
             separators=(",", ":"),
         )
         return hashlib.sha256(canonical.encode()).hexdigest()[:16]

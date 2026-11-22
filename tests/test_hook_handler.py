@@ -240,6 +240,16 @@ def test_handler_fails_open_on_invalid_session_id(state_env: dict[str, str]) -> 
     assert sessions == []
 
 
+def test_handler_refuses_a_session_id_that_reads_as_an_option(state_env: dict[str, str]) -> None:
+    """``ephor resume`` passes the id to the agent CLI, where ``-…`` is a flag."""
+    result = _fire_hook(
+        {"session_id": "--dangerously-skip-permissions", "hook_event_name": "SessionStart"},
+        state_env,
+    )
+    assert result.returncode == 0
+    assert list(Path(state_env["EPHOR_STATE_DIR"]).rglob("*.json")) == []
+
+
 def test_handler_fails_open_on_garbage_input(state_env: dict[str, str]) -> None:
     result = subprocess.run(
         ["bash", str(HANDLER)],
