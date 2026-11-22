@@ -1542,11 +1542,12 @@ def _cmd_audit_weekly(*, weeks: int, as_json: bool) -> int:
     work = {key: item.session_ids for key, item in work_items.load_all().items()}
     # A ticket finished this week may have been started weeks before it:
     # look back a month past the window for the sessions that did the work.
-    costs: dict[str, float] = defaultdict(float)
+    costs: dict[str, list[weekly.SessionCost]] = defaultdict(list)
     unpriced: set[str] = set()
     for item in auditing.collect(since_sec=(weeks * 7 + 30) * 86400.0):
         if item.ticket:
-            costs[item.ticket.upper()] += item.equiv_cost_usd
+            began = weekly.parse_time(item.first_at)
+            costs[item.ticket.upper()].append((began, item.equiv_cost_usd))
             unpriced.update(item.unpriced_models)
     report = weekly.compute(
         eventlog.read(),
@@ -1554,7 +1555,7 @@ def _cmd_audit_weekly(*, weeks: int, as_json: bool) -> int:
         weeks=weeks,
         board=settings,
         work_sessions=work,
-        cost_by_ticket=dict(costs),
+        session_costs=dict(costs),
         findings=review_findings.read().findings,
     )
     if unpriced:
@@ -1637,7 +1638,7 @@ def _print_weekly(report: WeeklyReport) -> None:
                 for w in columns
             ],
         ),
-        ("equiv $ / Done", [_fmt_spread(w.cost_per_done, money) for w in columns]),
+        ("equiv $ / Done (its cycle)", [_fmt_spread(w.cost_per_done, money) for w in columns]),
         ("review findings", [_fmt_findings(w.findings) for w in columns]),
     ]
     for label, cells in rows:

@@ -426,7 +426,7 @@ tmux new-window -d -n attention 'watch -c -n 1800 ephor attention'
    | confirm latency | flow run created awaiting confirmation → approved or denied (an expiry is not an answer) |
    | agent success | merged ÷ (merged + closed-unmerged) PRs, deduped across the dashboard's and the tick's lines |
    | rework | backward lane moves (Review → In Progress, Done reopened), and how many Done tickets had one |
-   | equiv $ / Done | the audit's per-session equivalent cost summed per ticket — still not a bill |
+   | equiv $ / Done (its cycle) | the audit's equivalent cost of the sessions that started in that Done's cycle (after the ticket's previous Done, up to this one) — a reopened ticket is not charged twice, and work in flight now is in no Done yet. Still not a bill |
    | review findings | see below |
 
    Below the table: cycle time per lane, closed PRs by reason, and review

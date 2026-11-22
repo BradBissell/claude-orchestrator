@@ -155,7 +155,7 @@ def _report(**kw: Any) -> weekly.Report:
         weeks=2,
         board=BOARD,
         work_sessions={"DR-2": ["s2"]},
-        cost_by_ticket={"DR-1": 4.0},
+        session_costs={"DR-1": [(datetime(2026, 11, 10, 12, 5, tzinfo=UTC), 4.0)]},
         findings=[finding, Finding(finding_id="old", ts="2026-01-01T00:00:00Z")],
         **kw,
     )
@@ -418,6 +418,27 @@ def test_a_reopened_tickets_second_cycle_does_not_recount_the_first_cycles_waits
     assert week.human_wait_min == [180.0, 0.0]
 
 
+def test_a_done_ticket_is_charged_only_the_sessions_of_its_own_cycle() -> None:
+    events = [
+        _move("DR-3", _at(16, 1), "To Do", "In Progress"),
+        _move("DR-3", _at(16, 6), "In Progress", "Done"),
+        _move("DR-3", _at(17, 6), "Done", "In Progress"),
+        _move("DR-3", _at(18, 6), "In Progress", "Done"),
+    ]
+    sessions: list[weekly.SessionCost] = [
+        # Launched before the ticket was moved: still this cycle's work.
+        (datetime(2026, 11, 16, 0, 30, tzinfo=UTC), 1.0),
+        (datetime(2026, 11, 17, 7, tzinfo=UTC), 2.0),
+        # In flight after the last Done: nobody's cycle yet.
+        (datetime(2026, 11, 18, 9, tzinfo=UTC), 40.0),
+        (None, 8.0),
+    ]
+    report = weekly.compute(events, now=NOW, weeks=1, board=BOARD, session_costs={"DR-3": sessions})
+    (week,) = report.weeks
+    assert week.cost_per_done == [1.0, 2.0]
+    assert any("no start time" in n for n in report.notes)
+
+
 # --- the CLI ---------------------------------------------------------------------
 
 
@@ -477,10 +498,44 @@ def test_audit_weekly_text(
     _write_log(_shifted(_events()))
     assert main(["audit", "--weekly"]) == 0
     out = capsys.readouterr().out
-    for label in ("Done tickets", "lead time", "human wait", "agent success", "equiv $ / Done"):
+    for label in (
+        "Done tickets",
+        "lead time",
+        "human wait",
+        "agent success",
+        "equiv $ / Done (its cycle)",
+    ):
         assert label in out
     assert "not a bill" in out
     assert main(["audit", "--weekly", "--weeks", "0"]) == 2
+
+
+def test_audit_weekly_charges_each_done_its_own_cycles_sessions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ephor import audit
+
+    monkeypatch.setenv("EPHOR_TRANSCRIPT_ROOT", str(tmp_path / "transcripts"))
+    events = _shifted(
+        [
+            _move("DR-3", _at(16, 1), "To Do", "In Progress"),
+            Event(EventKind.SESSION_STARTED, _at(16, 2), session_id="a", ticket="DR-3"),
+            _move("DR-3", _at(16, 6), "In Progress", "Done"),
+            _move("DR-3", _at(17, 6), "Done", "In Progress"),
+            Event(EventKind.SESSION_STARTED, _at(17, 7), session_id="b", ticket="DR-3"),
+            _move("DR-3", _at(18, 6), "In Progress", "Done"),
+        ]
+    )
+    _write_log(events)
+    for sid, started, cost in (("a", events[1].at, 1.0), ("b", events[4].at, 2.0)):
+        audit.record(
+            audit.SessionAudit(session_id=sid, ticket="DR-3", equiv_cost_usd=cost, first_at=started)
+        )
+    assert main(["audit", "--weekly", "--weeks", "2", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    cost = data["total"]["equiv_cost_usd_per_done"]
+    # Each Done is charged its own cycle's session, not the ticket's $3 total.
+    assert (cost["n"], cost["p50"], cost["p85"]) == (2, 1.0, 2.0)
 
 
 def test_close_reason_is_recorded_in_the_log(capsys: pytest.CaptureFixture[str]) -> None:

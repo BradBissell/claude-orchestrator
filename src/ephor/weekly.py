@@ -94,7 +94,8 @@ def spread(values: Sequence[float]) -> dict[str, Any]:
     return {"n": len(values), "p50": percentile(values, 0.5), "p85": percentile(values, 0.85)}
 
 
-def _parse(raw: str) -> datetime | None:
+def parse_time(raw: str) -> datetime | None:
+    """An aware datetime from an ISO-8601 string, or None (naive or unreadable)."""
     try:
         moment = datetime.fromisoformat((raw or "").replace("Z", "+00:00"))
     except ValueError:
@@ -195,7 +196,7 @@ def moves(events: Iterable[eventlog.Event], board: BoardSettings | None = None) 
     for event in events:
         if event.kind is not eventlog.EventKind.TICKET_TRANSITIONED or not event.ticket:
             continue
-        when = _parse(event.at)
+        when = parse_time(event.at)
         if when is None:
             continue
         extra = event.extra or {}
@@ -237,7 +238,7 @@ def moves(events: Iterable[eventlog.Event], board: BoardSettings | None = None) 
                 from_index=from_index,
                 to_index=to_index,
                 appeared=appeared,
-                entered_at=_parse(str(extra.get("entered_at") or "")) if appeared else None,
+                entered_at=parse_time(str(extra.get("entered_at") or "")) if appeared else None,
                 seq=seq,
             )
         )
@@ -411,7 +412,7 @@ def session_waits(
 
     for event in events:
         sid = event.session_id
-        when = _parse(event.at)
+        when = parse_time(event.at)
         if not sid or when is None:
             continue
         if event.kind is eventlog.EventKind.SESSION_STARTED:
@@ -448,7 +449,7 @@ def confirm_waits(events: Iterable[eventlog.Event]) -> list[Interval]:
     for event in events:
         extra = event.extra or {}
         run_id = str(extra.get("run_id") or "")
-        when = _parse(event.at)
+        when = parse_time(event.at)
         if not run_id or when is None:
             continue
         if (
@@ -489,7 +490,7 @@ def pr_outcomes(events: Sequence[eventlog.Event], tickets: Mapping[str, str]) ->
     latest: dict[tuple[str, int], PrOutcome] = {}
     reasons: dict[tuple[str, int], str] = {}
     for event in events:
-        when = _parse(event.at)
+        when = parse_time(event.at)
         if when is None:
             continue
         if event.kind is eventlog.EventKind.CLOSE_REASON and event.ticket:
@@ -528,6 +529,27 @@ def pr_outcomes(events: Sequence[eventlog.Event], tickets: Mapping[str, str]) ->
     return found
 
 
+# A session's start (None when unknown) and its equivalent cost, in USD.
+SessionCost = tuple[datetime | None, float]
+
+
+def cycle_cost(done: Completion, sessions: Iterable[SessionCost]) -> float | None:
+    """What the sessions started in ``done``'s cycle cost, or None for none known.
+
+    The cycle runs from the ticket's previous Done (exclusive) to this one
+    (inclusive). Not from its observed start: the agent is often launched
+    before the ticket is moved into progress, and that is this cycle's work.
+    """
+    total: float | None = None
+    for when, cost in sessions:
+        if when is None or when > done.done_at:
+            continue
+        if done.previous_done_at is not None and when <= done.previous_done_at:
+            continue
+        total = (total or 0.0) + cost
+    return total
+
+
 # --- the report ------------------------------------------------------------------
 
 
@@ -550,6 +572,7 @@ class Week:
     rework_tickets: set[str] = field(default_factory=set)
     done_with_rework: int = 0
     cost_per_done: list[float] = field(default_factory=list)
+    cost_unknown: int = 0
     findings: FindingStats = field(default_factory=FindingStats)
 
     @property
@@ -582,7 +605,11 @@ class Week:
                 "done_with_rework": self.done_with_rework,
                 "done_n": len(self.done),
             },
-            "equiv_cost_usd_per_done": spread(self.cost_per_done),
+            # Sessions started in each Done ticket's cycle (see compute).
+            "equiv_cost_usd_per_done": {
+                **spread(self.cost_per_done),
+                "no_session_in_cycle": self.cost_unknown,
+            },
             "review_findings": self.findings.to_dict(),
         }
 
@@ -619,15 +646,21 @@ def compute(
     weeks: int = 4,
     board: BoardSettings | None = None,
     work_sessions: Mapping[str, Iterable[str]] | None = None,
-    cost_by_ticket: Mapping[str, float] | None = None,
+    session_costs: Mapping[str, Sequence[SessionCost]] | None = None,
     findings: Iterable[Finding] = (),
 ) -> Report:
     """Fold the tape (and the cost and findings joined to it) into ``weeks`` ISO weeks.
 
     Pure: everything it reads is passed in, so ``ephor audit --weekly`` and
-    the tests differ only in where the inputs came from. ``cost_by_ticket``
-    None means "not computed"; a ticket missing from it has no cost data and
-    is left out of the $ figures rather than counted as free.
+    the tests differ only in where the inputs came from.
+
+    ``session_costs`` (ticket -> each session's start and equivalent cost)
+    None means "not computed". A Done ticket is charged the sessions that
+    started in *its cycle* — after the ticket's previous Done, up to this
+    one — so a ticket reopened and finished again is not charged twice, and
+    the work in flight on it now is not charged to the last Done. A cycle
+    none of whose sessions are known is left out of the $ figures rather
+    than counted as free.
     """
     weeks = max(1, weeks)
     starts = week_starts(now, weeks)
@@ -675,8 +708,13 @@ def compute(
                 target.no_start += 1
             if done.backward_moves:
                 target.done_with_rework += 1
-            if cost_by_ticket is not None and done.ticket in cost_by_ticket:
-                target.cost_per_done.append(cost_by_ticket[done.ticket])
+        if session_costs is not None:
+            cost = cycle_cost(done, session_costs.get(done.ticket, ()))
+            for target in (week, total):
+                if cost is None:
+                    target.cost_unknown += 1
+                else:
+                    target.cost_per_done.append(cost)
 
     for move in all_moves:
         week = bucket(move.at)
@@ -753,8 +791,21 @@ def compute(
         "human wait counts WAITING_* time only while the dashboard was running (it is the "
         "one writer of session status lines), plus flow confirm latency"
     )
-    if cost_by_ticket is None:
+    if session_costs is None:
         notes.append("cost not computed")
+    else:
+        undated_sessions = sum(
+            1 for sessions in session_costs.values() for when, _ in sessions if when is None
+        )
+        if total.cost_unknown:
+            notes.append(
+                f"{total.cost_unknown} Done ticket(s) have no audited session in their cycle: "
+                "left out of $ / Done"
+            )
+        if undated_sessions:
+            notes.append(
+                f"{undated_sessions} audited session(s) with no start time are in no cycle's $"
+            )
     if undated:
         notes.append(f"{undated} review finding(s) with an unreadable ts were left out")
     return Report(
