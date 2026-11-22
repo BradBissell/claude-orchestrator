@@ -218,6 +218,9 @@ def test_agent_success_dedupes_and_buckets_close_reasons() -> None:
     assert (w47.merged, w47.closed, w47.success_rate) == (0, 2, 0.0)
     # The PR-specific reason beats the ticket-wide one; nothing recorded is "unrecorded".
     assert report.close_reasons == {"superseded": 1, "unrecorded": 1}
+    # Superseded is not the agent's output; unrecorded may be.
+    assert (w47.closed_agent, w47.agent_success_rate) == (1, 0.0)
+    assert any("on_pr" in n for n in report.notes)
 
 
 def test_cost_lane_cycle_time_and_findings() -> None:
@@ -242,7 +245,15 @@ def test_json_shape_carries_n_with_every_figure() -> None:
         "no_observed_start": 0,
         "estimated_start": 0,
     }
-    assert w46["agent_success"] == {"merged": 1, "closed_unmerged": 0, "n": 1, "rate": 1.0}
+    assert w46["agent_success"] == {
+        "merged": 1,
+        "closed_unmerged": 0,
+        "n": 1,
+        "rate": 1.0,
+        "closed_agent_output_or_unrecorded": 0,
+        "agent_output_n": 1,
+        "agent_output_rate": 1.0,
+    }
     assert data["total"]["done"]["n"] == 2
     assert data["cost_note"].endswith("not a bill")
     json.dumps(data)
@@ -488,6 +499,35 @@ def test_unmatched_dispositions_are_counted_not_dropped() -> None:
     assert any("2 review disposition(s) have no finding line" in n for n in report.notes)
     # Nothing writes submitted/edited yet, and the report says so.
     assert any("nothing writes them yet" in n for n in report.notes)
+
+
+def test_tickets_that_leave_the_board_before_done_are_noted() -> None:
+    events = [
+        _move("DR-7", _at(16), "To Do", "In Progress"),
+        _move("DR-8", _at(16), "To Do", "In Progress"),
+        _move("DR-9", _at(16), "In Progress", "Done"),
+    ]
+    report = weekly.compute(events, now=NOW, weeks=1, board=BOARD, on_board={"DR-8"})
+    assert any(
+        "1 ticket(s) moved in this window left the board before Done (DR-7)" in n
+        for n in report.notes
+    )
+    # Not known what is on the board: nothing is claimed.
+    unknown = weekly.compute(events, now=NOW, weeks=1, board=BOARD)
+    assert not any("left the board" in n for n in unknown.notes)
+
+
+def test_a_log_that_starts_inside_the_window_is_noted() -> None:
+    events = [_move("DR-1", _at(18), "To Do", "In Progress")]
+    report = weekly.compute(events, now=NOW, weeks=2, board=BOARD)
+    assert any("oldest event read" in n for n in report.notes)
+    full = weekly.compute(
+        [_move("DR-1", "2026-10-01T12:00:00+00:00", "To Do", "In Progress"), *events],
+        now=NOW,
+        weeks=2,
+        board=BOARD,
+    )
+    assert not any("oldest event read" in n for n in full.notes)
 
 
 # --- the CLI ---------------------------------------------------------------------

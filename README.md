@@ -424,7 +424,7 @@ tmux new-window -d -n attention 'watch -c -n 1800 ephor attention'
    | lead time | first move into an in-progress status → Done, per Done ticket. A ticket that came onto the board already in progress (a board of *your* tickets usually first sees one as it is assigned and started) starts at Jira's status-category change date instead, and the notes say how many did; one with no known start is left out, never counted as zero |
    | human wait / Done | minutes the ticket's sessions sat in `WAITING_PERMISSION` / `WAITING_ANSWER`, plus the confirm latency of its flow runs. One wait counts at most `--wait-cap` (default 8h; `off` to disable) and the notes say how many were capped; a wait that ended with its session killed, closed or DEAD was never answered and is not counted |
    | confirm latency | flow run created awaiting confirmation → approved or denied (an expiry is not an answer) |
-   | agent success | merged ÷ (merged + closed-unmerged) PRs, deduped across the dashboard's and the tick's lines |
+   | agent success | merged ÷ (merged + closed-unmerged) PRs, deduped across the dashboard's and the tick's lines; below it, merged ÷ (merged + closed for `agent-output` or with no reason recorded), which leaves out PRs closed for spec and WIP reasons. Only PRs the tick looks up (`on_pr` rules) or the dashboard saw while running are counted |
    | rework | backward lane moves (Review → In Progress, Done reopened), and how many Done tickets had one |
    | equiv $ / Done (its cycle) | the audit's equivalent cost of the sessions that started in that Done's cycle (after the ticket's previous Done, up to this one) — a reopened ticket is not charged twice, and work in flight now is in no Done yet. Still not a bill |
    | review findings | see below |
@@ -436,7 +436,8 @@ tmux new-window -d -n attention 'watch -c -n 1800 ephor attention'
    [--pr N]`**; anything not recorded counts as `unrecorded`. Waits are only
    seen while the dashboard runs (it writes the session status lines), and
    throughput and lead time need the flows tick — the report's notes say
-   when either is missing.
+   when either is missing, when tickets left the board before Done, and
+   when the event log starts after the window does (rotation).
 
    **Review findings.** The review skills append one JSON line per finding
    (and per disposition: `fixed`, `dismissed`, `wrong`, `submitted`,

@@ -1541,6 +1541,7 @@ def _cmd_audit_weekly(*, weeks: int, as_json: bool, wait_cap: str = "8h") -> int
 
     from ephor import audit as auditing
     from ephor import board, eventlog, review_findings, weekly, work_items
+    from ephor.flows import snapshot as board_snapshot
 
     if weeks < 1:
         print("ephor: --weeks must be at least 1", file=sys.stderr)
@@ -1565,6 +1566,8 @@ def _cmd_audit_weekly(*, weeks: int, as_json: bool, wait_cap: str = "8h") -> int
             costs[item.ticket.upper()].append((began, item.equiv_cost_usd))
             unpriced.update(item.unpriced_models)
     findings_log = review_findings.read()
+    snapshot = board_snapshot.load()
+    on_board = set(snapshot.tickets) if snapshot is not None else None
     report = weekly.compute(
         eventlog.read(),
         now=now,
@@ -1575,6 +1578,7 @@ def _cmd_audit_weekly(*, weeks: int, as_json: bool, wait_cap: str = "8h") -> int
         findings=findings_log.findings,
         wait_cap_sec=cap,
         unmatched=findings_log.unmatched,
+        on_board=on_board,
     )
     if unpriced:
         report.notes.append(f"tokens counted but not priced for: {', '.join(sorted(unpriced))}")
@@ -1646,6 +1650,10 @@ def _print_weekly(report: WeeklyReport) -> None:
         (
             "agent success",
             [_fmt_rate(w.success_rate, w.merged, w.merged + w.closed) for w in columns],
+        ),
+        (
+            "  vs agent-output",
+            [_fmt_rate(w.agent_success_rate, w.merged, w.merged + w.closed_agent) for w in columns],
         ),
         (
             "rework",

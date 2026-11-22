@@ -18,7 +18,9 @@ per week, from the tape ephor already keeps:
   (``flow_created`` awaiting → ``flow_approved`` / ``flow_cancelled``). This
   is the factory's load on its constraint.
 * **Agent success** — merged ÷ (merged + closed-unmerged) PRs, with the close
-  reasons ``ephor work close-reason`` recorded ("unrecorded" otherwise).
+  reasons ``ephor work close-reason`` recorded ("unrecorded" otherwise); and
+  the stricter merged ÷ (merged + closed for ``agent-output`` or with no
+  reason recorded), which leaves out PRs closed for spec and WIP reasons.
 * **Rework** — backward lane moves (Peer Review → In Progress, Done → …).
 * **Equivalent $ per Done ticket** — :mod:`ephor.audit`'s per-session cost,
   summed per ticket. Still not a bill.
@@ -45,7 +47,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -74,6 +76,7 @@ CLOSE_REASONS = (
     "agent-output",
 )
 UNRECORDED = "unrecorded"
+AGENT_OUTPUT = "agent-output"
 
 WAITING = frozenset({"WAITING_PERMISSION", "WAITING_ANSWER"})
 _DEAD = "DEAD"
@@ -565,6 +568,37 @@ def cycle_cost(done: Completion, sessions: Iterable[SessionCost]) -> float | Non
     return total
 
 
+def _left_the_board(
+    all_moves: Sequence[Move],
+    bucket: Callable[[datetime], Week | None],
+    on_board: Collection[str] | None,
+) -> tuple[set[str], int]:
+    """Tickets that left the board before Done: (gone now, count that came back).
+
+    Gone: moved in the window, last seen in a status outside done, and not
+    on the board now (only when ``on_board`` is known). Came back: appeared
+    in the window after having been seen outside done before.
+    """
+    last: dict[str, Move] = {}
+    moved: set[str] = set()
+    returned = 0
+    for move in all_moves:
+        before = last.get(move.ticket)
+        in_window = bucket(move.at) is not None
+        if in_window:
+            moved.add(move.ticket)
+            if move.appeared and before is not None and before.to_category != _DONE:
+                returned += 1
+        last[move.ticket] = move
+    gone: set[str] = set()
+    if on_board is not None:
+        board = {key.upper() for key in on_board}
+        gone = {
+            ticket for ticket in moved if ticket not in board and last[ticket].to_category != _DONE
+        }
+    return gone, returned
+
+
 # --- the report ------------------------------------------------------------------
 
 
@@ -583,6 +617,8 @@ class Week:
     confirm_sec: list[float] = field(default_factory=list)
     merged: int = 0
     closed: int = 0
+    # Closed for agent-output, or with no reason recorded (it may have been).
+    closed_agent: int = 0
     backward_moves: int = 0
     rework_tickets: set[str] = field(default_factory=set)
     done_with_rework: int = 0
@@ -593,6 +629,12 @@ class Week:
     @property
     def success_rate(self) -> float | None:
         total = self.merged + self.closed
+        return self.merged / total if total else None
+
+    @property
+    def agent_success_rate(self) -> float | None:
+        """merged ÷ (merged + closed for the agent's output, or for no recorded reason)."""
+        total = self.merged + self.closed_agent
         return self.merged / total if total else None
 
     def to_dict(self) -> dict[str, Any]:
@@ -613,6 +655,9 @@ class Week:
                 "closed_unmerged": self.closed,
                 "n": self.merged + self.closed,
                 "rate": self.success_rate,
+                "closed_agent_output_or_unrecorded": self.closed_agent,
+                "agent_output_n": self.merged + self.closed_agent,
+                "agent_output_rate": self.agent_success_rate,
             },
             "rework": {
                 "backward_moves": self.backward_moves,
@@ -671,6 +716,7 @@ def compute(
     findings: Iterable[Finding] = (),
     wait_cap_sec: float | None = DEFAULT_WAIT_CAP_SEC,
     unmatched: Iterable[Unmatched] = (),
+    on_board: Collection[str] | None = None,
 ) -> Report:
     """Fold the tape (and the cost and findings joined to it) into ``weeks`` ISO weeks.
 
@@ -684,6 +730,10 @@ def compute(
     the work in flight on it now is not charged to the last Done. A cycle
     none of whose sessions are known is left out of the $ figures rather
     than counted as free.
+
+    ``on_board`` is the tickets the flows snapshot holds now (None: not
+    known); a ticket moved in the window whose last move was not into done
+    and that is no longer on the board left before Done, and is noted.
 
     ``wait_cap_sec`` caps each session wait (not a confirm latency, which
     ``confirm_ttl`` already bounds); None or 0 leaves them uncapped.
@@ -775,6 +825,7 @@ def compute(
                 target.merged += 1
             else:
                 target.closed += 1
+                target.closed_agent += outcome.reason in (AGENT_OUTPUT, UNRECORDED)
         if outcome.state == "CLOSED":
             close_reasons[outcome.reason] = close_reasons.get(outcome.reason, 0) + 1
 
@@ -821,6 +872,25 @@ def compute(
             "first seen, before ephor logged Jira's date for it, or never in progress): no "
             "lead time for them"
         )
+    left, returned = _left_the_board(all_moves, bucket, on_board)
+    if left:
+        notes.append(
+            f"{len(left)} ticket(s) moved in this window left the board before Done "
+            f"({', '.join(sorted(left)[:5])}{'…' if len(left) > 5 else ''}): no completion "
+            "is counted for them"
+        )
+    if returned:
+        notes.append(
+            f"{returned} ticket(s) left the board before Done and came back: their cycle "
+            "restarts at the return"
+        )
+    oldest = min((t for t in (parse_time(e.at) for e in events) if t is not None), default=None)
+    if oldest is not None and oldest > window_start:
+        notes.append(
+            f"the oldest event read is from {oldest.astimezone():%Y-%m-%d %H:%M}, after the "
+            f"window starts ({window_start:%Y-%m-%d}): the log was rotated or started then, so "
+            "the first weeks are incomplete"
+        )
     if not all_moves:
         notes.append(
             "no ticket_transitioned lines: throughput, lead time and rework need the flows "
@@ -835,6 +905,11 @@ def compute(
         notes.append(
             f"{capped} session wait(s) longer than {wait_cap_sec / 3600:g}h were counted as "
             f"{wait_cap_sec / 3600:g}h (--wait-cap)"
+        )
+    if total.merged or total.closed:
+        notes.append(
+            "PR outcomes are seen only for tickets the flows tick looks PRs up for (on_pr "
+            "rules) and for sessions while the dashboard runs; agent success is over those"
         )
     if session_costs is None:
         notes.append("cost not computed")
