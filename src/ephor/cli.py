@@ -756,7 +756,7 @@ def _cmd_uninstall(*, dry_run: bool, restore_backup: bool, provider: str) -> int
 
 
 def _cmd_refresh_tmux() -> int:
-    """Scan tmux + /proc to backfill tmux mappings on existing state files."""
+    """Scan tmux + the process tree to backfill tmux mappings on existing state files."""
     from ephor.config import state_dir
     from ephor.tmux.discover import discover_panes, enrich_state_files
 

@@ -1,34 +1,26 @@
-"""Tests for the per-session CPU activity sampler.
-
-Linux-only — skipped on platforms without /proc/<pid>/stat.
-"""
+"""Tests for the per-session CPU activity sampler."""
 
 from __future__ import annotations
 
 import os
-import sys
 import time
-
-import pytest
 
 from ephor.tui.activity import (
     WINDOW,
     ActivitySampler,
-    _read_cpu_jiffies,
+    _read_cpu_seconds,
 )
 
-pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires /proc")
+
+def test_read_cpu_seconds_for_self() -> None:
+    secs = _read_cpu_seconds(os.getpid())
+    assert secs is not None
+    assert secs >= 0
 
 
-def test_read_cpu_jiffies_for_self_returns_int() -> None:
-    j = _read_cpu_jiffies(os.getpid())
-    assert j is not None
-    assert j >= 0
-
-
-def test_read_cpu_jiffies_for_missing_pid_returns_none() -> None:
+def test_read_cpu_seconds_for_missing_pid_returns_none() -> None:
     # PID 1 always exists; pick something that almost certainly doesn't.
-    assert _read_cpu_jiffies(2_000_000_001) is None
+    assert _read_cpu_seconds(2_000_000_001) is None
 
 
 def test_sampler_first_sample_is_baseline_only() -> None:
@@ -56,16 +48,16 @@ def test_sampler_clamps_to_one() -> None:
     """Synthetic test: feed an impossibly-large jiffy delta, expect clamp to 1.0."""
     s = ActivitySampler()
     pid = 12345
-    # Inject a fake "previous" sample, then patch _read_cpu_jiffies to force a huge delta.
-    s._last[pid] = (time.monotonic() - 0.5, 0)
+    # Inject a fake "previous" sample, then patch _read_cpu_seconds to force a huge delta.
+    s._last[pid] = (time.monotonic() - 0.5, 0.0)
     import ephor.tui.activity as activity_module
 
-    real = activity_module._read_cpu_jiffies
-    activity_module._read_cpu_jiffies = lambda _pid: 10**9  # type: ignore[assignment]
+    real = activity_module._read_cpu_seconds
+    activity_module._read_cpu_seconds = lambda _pid: 1e9  # type: ignore[assignment]
     try:
         s.sample(pid)
     finally:
-        activity_module._read_cpu_jiffies = real
+        activity_module._read_cpu_seconds = real
     assert s.samples_for(pid) == [1.0]
 
 

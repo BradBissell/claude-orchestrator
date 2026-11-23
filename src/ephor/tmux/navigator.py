@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
+from ephor import osproc
 from ephor.state.models import AgentState
 
 
@@ -66,24 +67,14 @@ def _session_exists(name: str) -> bool:
     return proc.returncode == 0
 
 
-# /proc-based ancestry walk — Linux-only, matches the depth cap used by
+# Ancestry walk (/proc on Linux, ps on macOS) — matches the depth cap used by
 # tmux/discover.py so a deeply-nested subagent still resolves to its pane.
 _MAX_ANCESTOR_DEPTH = 8
 
 
 def _read_ppid(pid: int) -> int | None:
     """Return the parent pid for `pid`, or None if it can't be read."""
-    try:
-        with open(f"/proc/{pid}/status", encoding="ascii", errors="ignore") as f:
-            for line in f:
-                if line.startswith("PPid:"):
-                    parts = line.split()
-                    if len(parts) >= 2 and parts[1].isdigit():
-                        return int(parts[1])
-                    return None
-    except OSError:
-        return None
-    return None
+    return osproc.parent_pid(pid)
 
 
 def _pid_descends_from(descendant: int, ancestor: int) -> bool:
@@ -147,7 +138,7 @@ def jump_to(state: AgentState) -> JumpOutcome:
     # closed and a new claude is started — so a `select-window` on a stale
     # pane_id silently lands the user in the *wrong* window. Failing here
     # with "can't find pane" lets the caller's existing rediscover path
-    # (enrich_state_files) walk /proc + tmux and update the state file.
+    # (enrich_state_files) walk the process tree + tmux and update the state file.
     if pane and state.agent_pid and not _pane_hosts_pid(pane, state.agent_pid):
         return JumpOutcome(
             JumpResult.FAILED,

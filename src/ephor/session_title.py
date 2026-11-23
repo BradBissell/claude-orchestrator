@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping, Sequence
 
+from ephor import osproc
 from ephor.state.models import AgentState
 from ephor.summarizer import MAX_LENGTH
 
@@ -24,26 +25,12 @@ from ephor.summarizer import MAX_LENGTH
 _MAX_ANCESTOR_DEPTH = 16
 
 
-def _read_ppid(pid: int) -> int | None:
-    try:
-        with open(f"/proc/{pid}/status", encoding="ascii", errors="ignore") as f:
-            for line in f:
-                if line.startswith("PPid:"):
-                    parts = line.split()
-                    if len(parts) >= 2 and parts[1].isdigit():
-                        return int(parts[1])
-                    return None
-    except OSError:
-        return None
-    return None
-
-
 def ancestor_pids(pid: int | None = None) -> list[int]:
     """Parent, grandparent, … of `pid` (default: this process), nearest first."""
     current = os.getpid() if pid is None else pid
     ancestors: list[int] = []
     for _ in range(_MAX_ANCESTOR_DEPTH):
-        parent = _read_ppid(current)
+        parent = osproc.parent_pid(current)
         if parent is None or parent <= 1:
             break
         ancestors.append(parent)

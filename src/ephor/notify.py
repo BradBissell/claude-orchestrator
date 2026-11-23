@@ -310,19 +310,11 @@ def _post(url: str, title: str, body: str, priority: str, tag: str, click: str =
 
 
 def _notify_send(title: str, body: str) -> bool:
-    """Local desktop fallback via libnotify. Best-effort, never raises."""
-    import subprocess
+    """Local desktop fallback: notify-send on Linux, osascript on macOS.
+    Best-effort, never raises."""
+    from ephor import osproc
 
-    try:
-        subprocess.run(  # noqa: S603 - fixed argv, no shell
-            ["/usr/bin/env", "notify-send", "-a", "ephor", title, body],
-            capture_output=True,
-            timeout=_TIMEOUT_SEC,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return True
+    return osproc.notify(title, body)
 
 
 # --- model ---------------------------------------------------------------

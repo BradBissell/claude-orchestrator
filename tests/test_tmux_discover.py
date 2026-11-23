@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -477,60 +478,42 @@ def test_corrupt_tab_concat_treated_as_missing(
     assert after["tmux_pane"] == "%9"
 
 
-def test_read_session_id_from_cmdline_round_trip(tmp_path: Path) -> None:
-    """Synthesize a fake /proc/<pid>/cmdline and confirm extraction."""
-    proc = tmp_path / "proc"
-    proc.mkdir()
-    pid_dir = proc / "1234"
-    pid_dir.mkdir()
+def test_read_session_id_from_cmdline_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A UUID after a resume flag in the agent's argv is its session id."""
     sid = "deadbeef-dead-beef-dead-beefdeadbeef"
-    cmdline = b"\0".join([b"claude", b"--dangerously-skip-permissions", b"--resume", sid.encode()])
-    (pid_dir / "cmdline").write_bytes(cmdline)
-
-    # Patch the module to read from our fake /proc.
-    real_open = open
-
-    def fake_open(path: str | Path, *a: Any, **kw: Any) -> Any:
-        s = str(path)
-        if s.startswith("/proc/1234/"):
-            return real_open(proc / "1234" / Path(s).name, *a, **kw)
-        return real_open(path, *a, **kw)
-
-    import builtins
-
-    builtins.open = fake_open  # type: ignore[assignment]
-    try:
-        got = discover._read_session_id_from_cmdline(1234, ("--resume", "-r"))
-    finally:
-        builtins.open = real_open  # type: ignore[assignment]
-    assert got == sid
+    argv = ["claude", "--dangerously-skip-permissions", "--resume", sid]
+    monkeypatch.setattr(
+        discover.osproc, "process_cmdline", lambda pid: argv if pid == 1234 else None
+    )
+    assert discover._read_session_id_from_cmdline(1234, ("--resume", "-r")) == sid
+    assert discover._read_session_id_from_cmdline(4321, ("--resume", "-r")) is None
 
 
-def test_read_session_id_rejects_garbage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_read_session_id_rejects_garbage(monkeypatch: pytest.MonkeyPatch) -> None:
     """A non-UUID-shaped argument after --resume must be rejected."""
-    proc = tmp_path / "proc"
-    proc.mkdir()
-    pid_dir = proc / "9999"
-    pid_dir.mkdir()
-    cmdline = b"\0".join([b"claude", b"--resume", b"; rm -rf /"])
-    (pid_dir / "cmdline").write_bytes(cmdline)
+    argv = ["claude", "--resume", "; rm -rf /"]
+    monkeypatch.setattr(discover.osproc, "process_cmdline", lambda pid: argv)
+    assert discover._read_session_id_from_cmdline(9999, ("--resume", "-r")) is None
 
-    real_open = open
 
-    def fake_open(path: str | Path, *a: Any, **kw: Any) -> Any:
-        s = str(path)
-        if s.startswith("/proc/9999/"):
-            return real_open(proc / "9999" / Path(s).name, *a, **kw)
-        return real_open(path, *a, **kw)
+def test_read_session_id_from_real_proc_cmdline() -> None:
+    """End to end through osproc: a real child started with --resume <sid>."""
+    import sys
 
-    import builtins
-
-    builtins.open = fake_open  # type: ignore[assignment]
+    sid = "0badc0de-0000-4000-8000-00000000beef"
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "--resume", sid])
     try:
-        got = discover._read_session_id_from_cmdline(9999, ("--resume", "-r"))
+        got = None
+        # Right after fork the child still shows the parent's argv; wait for exec.
+        for _ in range(100):
+            got = discover._read_session_id_from_cmdline(child.pid, ("--resume",))
+            if got:
+                break
+            time.sleep(0.02)
+        assert got == sid
     finally:
-        builtins.open = real_open  # type: ignore[assignment]
-    assert got is None
+        child.kill()
+        child.wait()
 
 
 def test_discover_uses_pane_claude_sid_option(monkeypatch: pytest.MonkeyPatch) -> None:

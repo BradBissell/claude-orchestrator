@@ -1806,7 +1806,7 @@ class EphorApp(App[int]):
         #   - FAILED with "can't find {pane,window,session}": claude moved to a
         #     new pane (e.g. user closed the window and `claude --resume`d,
         #     leaving the recorded pane_id pointing at a dead pane).
-        # enrich_state_files re-walks /proc + tmux and overwrites the state
+        # enrich_state_files re-walks the process tree + tmux and overwrites the state
         # file when it finds the live agent_pid in a different pane.
         if _is_stale_tmux_ref(outcome):
             self._set_toast("looking up tmux pane…")
