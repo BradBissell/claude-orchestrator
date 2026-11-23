@@ -849,6 +849,89 @@ def _cmd_title(raw_title: str, *, clear: bool, session: str | None) -> int:
 # --- doctor ---------------------------------------------------------------
 
 
+def _hook_handler_path_dirs(handler: Path) -> list[str]:
+    """The PATH the hook handler resets itself to, read from the script."""
+    import re
+
+    try:
+        text = handler.read_text()
+    except OSError:
+        return []
+    m = re.search(r'^PATH="([^"]*)"$', text, re.MULTILINE)
+    return [d for d in m.group(1).split(":") if d] if m else []
+
+
+def _doctor_tool_checks(
+    *,
+    macos: bool,
+    which: Callable[..., str | None],
+    hook_path: list[str],
+) -> list[tuple[str, str, str]]:
+    """(level, label, detail) rows for the tools the hook handler and the
+    process lookups need. ``which`` is ``shutil.which``; ``hook_path`` is the
+    PATH the handler runs with (it resets its own, so a tool found only on
+    yours would still be missing there)."""
+    rows: list[tuple[str, str, str]] = []
+    hook_search = ":".join(hook_path) if hook_path else None
+
+    for tool in ("bash", "jq"):
+        if not which(tool):
+            rows.append(("fail", f"{tool} not on PATH", "hook handler will fail-open silently"))
+        elif hook_search is not None and not which(tool, path=hook_search):
+            rows.append(
+                (
+                    "fail",
+                    f"{tool} not on the hook handler's PATH",
+                    f"it searches {hook_search}; install {tool} there "
+                    "(e.g. Homebrew) or symlink it into /usr/local/bin",
+                )
+            )
+        else:
+            rows.append(("ok", f"{tool} on PATH", ""))
+
+    # The per-session lock: flock(1) where util-linux has it, else perl's
+    # flock(2) (macOS ships perl), else a best-effort pid file.
+    if which("flock"):
+        rows.append(("ok", "flock on PATH", ""))
+    elif which("perl"):
+        if macos:
+            rows.append(("ok", "session lock: perl flock(2)", "macOS has no flock(1)"))
+        else:
+            rows.append(
+                (
+                    "warn",
+                    "flock not on PATH",
+                    "hook handler locks through perl instead (util-linux)",
+                )
+            )
+    else:
+        rows.append(
+            (
+                "warn",
+                "neither flock nor perl on PATH",
+                "hook handler falls back to a pid-file lock; concurrent events may race",
+            )
+        )
+
+    if macos:
+        # No /proc: process facts come from ps and lsof.
+        if which("ps") or os.access("/bin/ps", os.X_OK):
+            rows.append(("ok", "ps available", ""))
+        else:
+            rows.append(("fail", "ps not found", "agent pid and pane lookups will be empty"))
+        if which("lsof") or os.access("/usr/sbin/lsof", os.X_OK):
+            rows.append(("ok", "lsof available", ""))
+        else:
+            rows.append(("warn", "lsof not found", "pane rediscovery can't read agent cwds"))
+        if which("osascript") or which("terminal-notifier"):
+            rows.append(("ok", "desktop notifications: osascript", ""))
+        else:
+            rows.append(("warn", "no osascript or terminal-notifier", "no desktop notifications"))
+    elif not os.path.exists("/proc/self/status"):
+        rows.append(("warn", "/proc not mounted", "agent pid and pane lookups will use ps"))
+    return rows
+
+
 def _cmd_doctor(*, provider: str = "all") -> int:
     """Diagnose hook installation, paths, and dependencies. Returns 0 if all
     checks pass, 1 on warnings, 2 on hard failures."""
@@ -873,12 +956,13 @@ def _cmd_doctor(*, provider: str = "all") -> int:
     def fail(label: str, detail: str = "") -> None:
         checks.append(("fail", label, detail))
 
-    # 1. Required CLI tools.
-    for tool in ("bash", "jq", "flock"):
-        if shutil.which(tool):
-            ok(f"{tool} on PATH")
-        else:
-            fail(f"{tool} not on PATH", "hook handler will fail-open silently")
+    # 1. Required CLI tools — per platform (macOS has no flock or /proc).
+    from ephor import osproc
+
+    hook_path = _hook_handler_path_dirs(hook_handler_path())
+    checks.extend(
+        _doctor_tool_checks(macos=osproc.is_macos(), which=shutil.which, hook_path=hook_path)
+    )
 
     # 2. tmux (warn-only — tmux isn't strictly required, just for jump-to-pane).
     if shutil.which("tmux"):
