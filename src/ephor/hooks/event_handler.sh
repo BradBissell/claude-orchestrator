@@ -310,7 +310,7 @@ CLAUDE_PID="$(find_claude_pid)"
 # --- helpers --------------------------------------------------------------
 read_field() {
   # $1 = field name, $2 = default. Reads from current state file.
-  if [ -f "$STATE_FILE" ]; then
+  if [ -s "$STATE_FILE" ]; then
     jq -r --arg f "$1" --arg d "$2" '.[$f] // $d' "$STATE_FILE" 2>/dev/null || printf '%s' "$2"
   else
     printf '%s' "$2"
@@ -328,6 +328,9 @@ write_state() {
   tmp="$(mktemp "$STATE_DIR/.tmp.XXXXXX")" || return
   trap 'rm -f "$tmp"' RETURN
   populate_tmux_mapping >"$tmp" || return
+  # Never replace state with an empty document (disk full, jq failure):
+  # an empty state file would poison every later merge.
+  [ -s "$tmp" ] || return
   # fsync the temp file's contents before rename — survives crashes.
   if command -v sync >/dev/null 2>&1; then
     sync -f "$tmp" 2>/dev/null || sync "$tmp" 2>/dev/null || true
@@ -339,7 +342,8 @@ write_state() {
 base_state() {
   # Emit the always-present base fields. Status + event-specific fields are
   # added by the event branch via jq merge.
-  if [ -f "$STATE_FILE" ]; then
+  # -s, not -f: an empty file (left by a full disk) is treated as a new session.
+  if [ -s "$STATE_FILE" ]; then
     jq -c \
       --arg ev "$EVENT_NAME" \
       --arg ts "$NOW" \

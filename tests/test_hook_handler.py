@@ -1270,3 +1270,25 @@ def test_a_lock_dir_that_is_a_symlink_is_refused(state_env: dict[str, str], tmp_
     assert _fire_hook(start, env).returncode == 0
     assert not _state_file(state_env, "sess-symlink").exists()
     assert list(elsewhere.iterdir()) == []
+
+
+def test_empty_state_file_is_treated_as_a_new_session(state_env: dict[str, str]) -> None:
+    # A full disk once left a 0-byte state file; every later event merged into
+    # jq's empty output and kept it empty forever.
+    sid = "test-session-empty"
+    sf = _state_file(state_env, sid)
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    sf.write_text("")
+    result = _fire_hook(
+        {
+            "session_id": sid,
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": "/tmp/myproject",
+            "prompt": "hi",
+        },
+        state_env,
+    )
+    assert result.returncode == 0, result.stderr
+    state = _read_state(state_env, sid)
+    assert state["session_id"] == sid
+    assert state["project_name"] == "myproject"
