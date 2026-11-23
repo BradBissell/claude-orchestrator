@@ -1,7 +1,8 @@
 """End-to-end tests for the hook handler shell script.
 
 These tests exercise the actual event_handler.sh by piping JSON to it and
-inspecting the resulting state file. They require `bash` and `jq` on PATH.
+inspecting the resulting state file. They require `bash` and `jq` on PATH,
+and `flock` or `perl` for the per-session lock.
 """
 
 from __future__ import annotations
@@ -64,13 +65,16 @@ def _read_state(env: dict[str, str], sid: str) -> dict[str, object]:
 
 
 def _required_tools_present() -> bool:
-    return all(shutil.which(t) for t in ("bash", "jq", "flock"))
+    # flock(1) or perl: macOS has no flock and the handler locks through perl.
+    return all(shutil.which(t) for t in ("bash", "jq")) and bool(
+        shutil.which("flock") or shutil.which("perl")
+    )
 
 
 @pytest.fixture(autouse=True)
 def _skip_if_tools_missing() -> None:
     if not _required_tools_present():
-        pytest.skip("requires bash + jq + flock on PATH")
+        pytest.skip("requires bash + jq + (flock or perl) on PATH")
 
 
 def test_session_start_writes_idle_state(state_env: dict[str, str]) -> None:
