@@ -1,13 +1,14 @@
-# ephor — coding-agent session orchestrator for Linux
+# ephor — coding-agent session orchestrator for Linux and macOS
 
 [![CI](https://github.com/BradBissell/ephor/actions/workflows/ci.yml/badge.svg)](https://github.com/BradBissell/ephor/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 
-A Linux-native TUI that watches every terminal coding-agent session you
-have running — **Claude Code, Gemini CLI, Antigravity CLI, Codex CLI, Grok
-CLI, and OpenCode** — and tells you, at a glance, which ones need your
-attention, which are still working, and which went idle.
+A tmux-native TUI for Linux and macOS that watches every terminal
+coding-agent session you have running — **Claude Code, Gemini CLI,
+Antigravity CLI, Codex CLI, Grok CLI, and OpenCode** — and tells you, at a
+glance, which ones need your attention, which are still working, and which
+went idle.
 
 > `ephor` (Greek *ἔφορος*, "overseer") began as `cco`, a Claude-Code-only
 > dashboard. It now speaks the hook protocol of five coding agents that
@@ -719,9 +720,16 @@ under `env -u` for `EPHOR_JIRA_TOKEN`, `JIRA_API_TOKEN`,
 
 ## Requirements
 
-- Linux (any modern distro; tested on Ubuntu 24.04)
+- Linux (any modern distro; tested on Ubuntu 24.04) or macOS
 - Python 3.11+
-- `jq` and `flock` on PATH (used by the shell hook handler)
+- `bash` and `jq` (used by the shell hook handler). The handler locks with
+  `flock` from util-linux on Linux; macOS has none, so there it uses `perl`,
+  which macOS ships. Install `jq` with Homebrew (`brew install jq`) or
+  MacPorts; the handler looks in `/opt/homebrew/bin` and `/opt/local/bin`
+  as well as the system directories. `ephor doctor` checks all of this.
+- On macOS, process lookups use the base-system `ps` and `lsof` (there is
+  no `/proc`), and desktop notifications use `osascript` (or
+  `terminal-notifier` if installed) instead of `notify-send`
 - tmux 3.2+ (for jump-to-pane navigation)
 - At least one supported coding agent installed (Claude Code, Gemini CLI,
   Antigravity CLI, Codex CLI, Grok CLI, or OpenCode) with a session run

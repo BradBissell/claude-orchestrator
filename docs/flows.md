@@ -31,8 +31,8 @@ take tick.lock → search Jira → diff against snapshot.json → create runs
 ```
 
 The dashboard runs a tick every 60 seconds while it is open. `ephor flows
-watch` does the same in a terminal, and a systemd timer can run `ephor
-flows tick` on a schedule. All three can run at once: a tick that finds
+watch` does the same in a terminal, and a systemd timer (a launchd agent on
+macOS) can run `ephor flows tick` on a schedule. All three can run at once: a tick that finds
 another tick holding the lock returns immediately, and a tick that finds the
 snapshot less than 45 seconds old is **skipped** before it asks Jira
 anything, so three tickers cost one search a minute. `ephor flows tick
@@ -191,7 +191,7 @@ which repo to ask `gh` about.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `tmux_session` | `""` | Session to open flow windows in. `""` means tmux's current session. Set it when ticks run outside tmux (the systemd timer). |
+| `tmux_session` | `""` | Session to open flow windows in. `""` means tmux's current session. Set it when ticks run outside tmux (the systemd timer or launchd agent). |
 | `max_active_agents` | `4` | Agent slots. A slot is a session still at work, started by a flow or by hand; one idle (or waiting at its prompt) longer than `settle` has finished and frees its slot. An approved agent run that finds every slot taken is **queued** (see [The agent queue](#the-agent-queue)). |
 | `max_runs_per_hour` | `6` | Agent (`start =`) launches across all flows in the last hour. |
 | `ticket_breaker` | `3` | Agent launches for one ticket in the last hour before that ticket's agent flows are blocked. |
@@ -637,7 +637,27 @@ AccuracySec=10s
 WantedBy=timers.target
 ```
 
-A tick run from systemd has no tmux client of its own, so set
+**As a launchd agent (macOS).** The same tick every minute, while you are
+logged in. Copy
+[`docs/examples/launchd/ephor.flows.plist`](examples/launchd/ephor.flows.plist)
+to `~/Library/LaunchAgents/`, replace `YOU` in it with your user name
+(launchd expands neither `~` nor `$HOME` in a plist), then:
+
+```sh
+install -m 600 /dev/null ~/.config/ephor/flows.env
+$EDITOR ~/.config/ephor/flows.env        # EPHOR_JIRA_URL=… EPHOR_JIRA_EMAIL=… EPHOR_JIRA_TOKEN=…
+plutil -lint ~/Library/LaunchAgents/ephor.flows.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ephor.flows.plist
+tail -f ~/Library/Logs/ephor-flows.log
+```
+
+launchd has no `EnvironmentFile`, so the agent runs `ephor flows tick`
+through `sh -c` after sourcing `flows.env` with `set -a`: keep each value
+shell-safe (quote it if it contains spaces or `$`). `launchctl kickstart -k
+gui/$(id -u)/ephor.flows` runs a tick now; `launchctl bootout
+gui/$(id -u)/ephor.flows` stops it.
+
+A tick run from systemd or launchd has no tmux client of its own, so set
 `[flows] tmux_session` to a session that exists (for example `main`);
 `ephor flows check` warns when it is empty outside tmux. A flow whose
 window can't be opened, because the tmux server isn't running or the
