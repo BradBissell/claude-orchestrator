@@ -729,7 +729,11 @@ under `env -u` for `EPHOR_JIRA_TOKEN`, `JIRA_API_TOKEN`,
   as well as the system directories. `ephor doctor` checks all of this.
 - On macOS, process lookups use the base-system `ps` and `lsof` (there is
   no `/proc`), and desktop notifications use `osascript` (or
-  `terminal-notifier` if installed) instead of `notify-send`
+  `terminal-notifier` if installed) instead of `notify-send`. Clicking an
+  `osascript` notification opens Script Editor, so for click-to-jump to the
+  session's tmux pane install `alerter`
+  (`brew install vjeantet/tap/alerter`) and allow it in System Settings →
+  Notifications
 - tmux 3.2+ (for jump-to-pane navigation)
 - At least one supported coding agent installed (Claude Code, Gemini CLI,
   Antigravity CLI, Codex CLI, Grok CLI, or OpenCode) with a session run
