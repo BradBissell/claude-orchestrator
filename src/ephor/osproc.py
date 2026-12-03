@@ -255,11 +255,11 @@ def _watch_alerter(proc: subprocess.Popen[str], click_command: str) -> None:
         result = json.loads(out or "{}")
     except (OSError, ValueError, subprocess.SubprocessError):
         return
-    if result.get("activationType") == "contentsClicked":
+    if click_command and result.get("activationType") == "contentsClicked":
         _run(["/bin/sh", "-c", click_command])
 
 
-def _notify_alerter(title: str, body: str, click_command: str) -> bool:
+def _notify_alerter(title: str, body: str, click_command: str = "") -> bool:
     """Notify through alerter, which reports clicks instead of running commands.
 
     Returns False when alerter is missing or refuses to post (not allowed
@@ -300,7 +300,7 @@ def _notify_alerter(title: str, body: str, click_command: str) -> bool:
 
 
 def _notify_macos(title: str, body: str, click_command: str = "") -> bool:
-    if click_command and _notify_alerter(title, body, click_command):
+    if _notify_alerter(title, body, click_command):
         return True
     # A click on an osascript notification is attributed to Script Editor and
     # opens it, so when there is somewhere to go (a tmux pane) terminal-notifier
@@ -357,7 +357,8 @@ def notifier_available() -> bool:
     """Whether :func:`notify` has a backend to call on this platform."""
     if is_macos():
         return bool(
-            _tool("osascript", "/usr/bin/osascript")
+            _tool("alerter", "/opt/homebrew/bin/alerter", "/usr/local/bin/alerter")
+            or _tool("osascript", "/usr/bin/osascript")
             or _tool("terminal-notifier", "/opt/homebrew/bin/terminal-notifier")
         )
     return shutil.which("notify-send") is not None

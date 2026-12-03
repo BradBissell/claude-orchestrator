@@ -218,6 +218,7 @@ def test_applescript_string_escapes(text: str, want: str) -> None:
 
 def test_notify_macos_uses_osascript(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(osproc, "is_macos", lambda: True)
+    monkeypatch.setattr(osproc, "_notify_alerter", lambda *a: False)
     monkeypatch.setattr(osproc, "_tool", lambda name, *fb: f"/usr/bin/{name}")
     fake = _fake(monkeypatch, {"osascript": (0, "")})
     assert osproc.notify('PR "42"', "CI red")
@@ -232,6 +233,7 @@ def test_notify_macos_uses_osascript(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_notify_macos_falls_back_to_terminal_notifier(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(osproc, "is_macos", lambda: True)
+    monkeypatch.setattr(osproc, "_notify_alerter", lambda *a: False)
     monkeypatch.setattr(osproc, "_tool", lambda name, *fb: f"/opt/homebrew/bin/{name}")
     fake = _fake(monkeypatch, {"osascript": (1, ""), "terminal-notifier": (0, "")})
     assert osproc.notify("t", "b")
@@ -240,6 +242,7 @@ def test_notify_macos_falls_back_to_terminal_notifier(monkeypatch: pytest.Monkey
 
 def test_notify_macos_without_any_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(osproc, "is_macos", lambda: True)
+    monkeypatch.setattr(osproc, "_notify_alerter", lambda *a: False)
     monkeypatch.setattr(osproc, "_tool", lambda name, *fb: None)
     assert osproc.notify("t", "b") is False
     assert osproc.notifier_available() is False
@@ -332,3 +335,11 @@ def test_alerter_dismiss_does_not_run_command(monkeypatch: pytest.MonkeyPatch) -
 def test_alerter_missing_returns_false(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(osproc, "_tool", lambda name, *fb: None)
     assert osproc._notify_alerter("t", "b", "jump") is False
+
+
+def test_notify_macos_uses_alerter_without_click_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(osproc, "is_macos", lambda: True)
+    seen: list[tuple[str, ...]] = []
+    monkeypatch.setattr(osproc, "_notify_alerter", lambda *a: seen.append(a) or True)
+    assert osproc.notify("t", "b")
+    assert seen == [("t", "b", "")]

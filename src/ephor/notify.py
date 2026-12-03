@@ -310,7 +310,7 @@ def _post(url: str, title: str, body: str, priority: str, tag: str, click: str =
 
 
 def _notify_send(title: str, body: str, click_command: str = "") -> bool:
-    """Local desktop fallback: notify-send on Linux, osascript on macOS.
+    """Local desktop fallback: notify-send on Linux, alerter on macOS.
     Best-effort, never raises."""
     from ephor import osproc
 
