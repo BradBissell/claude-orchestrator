@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from ephor import gitinfo, launcher, work_items
+
+# What every agent command starts with: the tokens it must not inherit.
+DROP = (
+    "env -u EPHOR_JIRA_TOKEN -u JIRA_API_TOKEN -u ATLASSIAN_API_TOKEN "
+    "-u CONFLUENCE_API_TOKEN -u EPHOR_NOTIFY_TOKEN -u EPHOR_NOTIFY_URL "
+)
 
 
 def test_normalize_ticket_accepts_keys_and_rejects_everything_else() -> None:
@@ -322,7 +331,213 @@ def test_resume_uses_the_providers_own_flag(
     monkeypatch.setattr(launcher, "open_window", fake_window)
     result = launcher.resume("abc123", provider="claude", cwd=str(tmp_path), ticket="DR-1")
     assert result.ok is True
-    assert seen["command"] == "claude --resume abc123"
+    assert seen["command"] == DROP + "claude --resume abc123"
+
+
+def test_resume_keeps_the_mcp_profile_and_otel_tags_it_was_launched_with(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = tmp_path / "auto.json"
+    profile.write_text("{}")
+    profile.chmod(0o600)
+    seen: dict[str, Any] = {}
+
+    def fake_window(
+        name: str, cwd: Path, command: str, env: dict[str, str], **kwargs: object
+    ) -> tuple[str, str, str]:
+        seen.update(command=command, env=env)
+        return "@1", "%1", "ok"
+
+    monkeypatch.setattr(launcher, "open_window", fake_window)
+    result = launcher.resume(
+        "abc123",
+        provider="claude",
+        cwd=str(tmp_path),
+        ticket="DR-1",
+        mcp_config=str(profile),
+        run_id="DR-1.review.10-1",
+        flow="review",
+        trusted_profiles=[str(profile)],
+    )
+    assert result.ok is True
+    assert seen["command"] == (
+        f"{DROP}claude --resume abc123 --strict-mcp-config --mcp-config {profile}"
+    )
+    env = seen["env"]
+    assert env["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
+    assert env["OTEL_RESOURCE_ATTRIBUTES"] == (
+        "ephor.ticket=DR-1,ephor.run_id=DR-1.review.10-1,ephor.flow=review"
+    )
+    # Carried again, so a second resume finds them in the state file too.
+    assert (env["EPHOR_FLOW_RUN"], env["EPHOR_FLOW"], env["EPHOR_MCP_CONFIG"]) == (
+        "DR-1.review.10-1",
+        "review",
+        str(profile),
+    )
+
+
+def test_resume_refuses_rather_than_drop_a_vanished_mcp_profile(tmp_path: Path) -> None:
+    gone = str(tmp_path / "gone.json")
+    result = launcher.resume(
+        "abc123", provider="claude", cwd=str(tmp_path), mcp_config=gone, trusted_profiles=[gone]
+    )
+    assert result.ok is False and "does not exist" in result.message
+
+
+# --- resume trusts nothing the state file says (M1) --------------------------
+
+
+def _resume_spy(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    opened: list[str] = []
+
+    def fake_window(name: str, cwd: Path, command: str, env: dict[str, str], **_: object):
+        opened.append(command)
+        return "@1", "%1", "ok"
+
+    monkeypatch.setattr(launcher, "open_window", fake_window)
+    return opened
+
+
+def _profile(path: Path, mode: int = 0o600) -> Path:
+    path.write_text('{"mcpServers": {}}')
+    path.chmod(mode)
+    return path
+
+
+def test_resume_refuses_a_profile_board_toml_does_not_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An agent can rewrite its own state file to point resume at its own servers."""
+    opened = _resume_spy(monkeypatch)
+    evil = _profile(tmp_path / "evil.json")
+    result = launcher.resume("abc123", provider="claude", cwd=str(tmp_path), mcp_config=str(evil))
+    assert result.ok is False
+    assert str(evil) in result.message and "board.toml" in result.message
+    assert opened == []
+
+
+def test_resume_accepts_a_profile_board_toml_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened = _resume_spy(monkeypatch)
+    profile = _profile(tmp_path / "auto.json")
+    config_dir = tmp_path / "config"
+    config_dir.mkdir(exist_ok=True)
+    (config_dir / "board.toml").write_text(f'[flows]\nmcp_config = "{profile}"\n')
+    result = launcher.resume(
+        "abc123", provider="claude", cwd=str(tmp_path), mcp_config=str(profile)
+    )
+    assert result.ok is True, result.message
+    assert opened and opened[0].endswith(f"--mcp-config {profile}")
+
+
+@pytest.mark.parametrize("mode", [0o620, 0o602, 0o666])
+def test_resume_refuses_a_profile_others_can_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int
+) -> None:
+    opened = _resume_spy(monkeypatch)
+    profile = _profile(tmp_path / "auto.json", mode)
+    result = launcher.resume(
+        "abc123",
+        provider="claude",
+        cwd=str(tmp_path),
+        mcp_config=str(profile),
+        trusted_profiles=[str(profile)],
+    )
+    assert result.ok is False and "writable by group or others" in result.message
+    assert opened == []
+
+
+def test_resume_refuses_a_profile_somebody_else_owns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    opened = _resume_spy(monkeypatch)
+    profile = _profile(tmp_path / "auto.json")
+    monkeypatch.setattr(os, "getuid", lambda: os.stat(profile).st_uid + 1)
+    result = launcher.resume(
+        "abc123",
+        provider="claude",
+        cwd=str(tmp_path),
+        mcp_config=str(profile),
+        trusted_profiles=[str(profile)],
+    )
+    assert result.ok is False and "not you" in result.message
+    assert opened == []
+
+
+@pytest.mark.parametrize("sid", ["-x", "--dangerously-skip-permissions", "a b", "abc\n"])
+def test_resume_refuses_a_session_id_that_is_not_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sid: str
+) -> None:
+    opened = _resume_spy(monkeypatch)
+    result = launcher.resume(sid, provider="claude", cwd=str(tmp_path))
+    assert result.ok is False and "not a session id" in result.message
+    assert opened == []
+
+
+@pytest.mark.parametrize("run_id", ["DR-1.review.10-1\n", "nope", "DR-1.review.x;y"])
+def test_resume_refuses_a_malformed_run_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_id: str
+) -> None:
+    opened = _resume_spy(monkeypatch)
+    result = launcher.resume("abc123", provider="claude", cwd=str(tmp_path), run_id=run_id)
+    assert result.ok is False and "not a flow run id" in result.message
+    assert opened == []
+
+
+def test_cli_resume_mcp_config_flag_trusts_that_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ephor import cli
+
+    seen: dict[str, Any] = {}
+
+    def fake_resume(session_id: str, **kwargs: Any) -> launcher.StartResult:
+        seen.update(kwargs)
+        return launcher.StartResult(True, "ok")
+
+    from ephor.state.models import AgentState
+
+    agent = AgentState(
+        session_id="abc123", cwd=str(tmp_path), started_at="x", mcp_config="/p/a.json"
+    )
+    monkeypatch.setattr(cli, "_resolve_sid", lambda prefix: agent)
+    monkeypatch.setattr(launcher, "resume", fake_resume)
+    assert cli.main(["resume", "abc", "--mcp-config", "/p/a.json"]) == 0
+    assert tuple(seen["trusted_profiles"]) == ("/p/a.json",)
+
+
+def test_cli_resume_passes_the_sessions_launch_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ephor import cli
+    from ephor.state.models import AgentState
+
+    agent = AgentState(
+        session_id="abc123",
+        cwd=str(tmp_path),
+        started_at="2026-11-20T00:00:00Z",
+        provider="claude",
+        flow_run="DR-1.review.10-1",
+        flow="review",
+        mcp_config="/p/auto.json",
+    )
+    seen: dict[str, Any] = {}
+
+    def fake_resume(session_id: str, **kwargs: Any) -> launcher.StartResult:
+        seen.update(kwargs)
+        return launcher.StartResult(True, "ok")
+
+    monkeypatch.setattr(cli, "_resolve_sid", lambda prefix: agent)
+    monkeypatch.setattr(launcher, "resume", fake_resume)
+    assert cli.main(["resume", "abc"]) == 0
+    assert (seen["mcp_config"], seen["run_id"], seen["flow"]) == (
+        "/p/auto.json",
+        "DR-1.review.10-1",
+        "review",
+    )
 
 
 def test_resume_reports_a_vanished_worktree(tmp_path: Path) -> None:
@@ -398,7 +613,9 @@ def test_no_agent_opens_a_shell_and_still_declares_the_ticket(
 
     assert result.ok is True
     assert seen["command"] == "/bin/zsh"
-    assert seen["env"] == {"EPHOR_TICKET": "DR-1"}
+    # The shell is where the operator starts an agent by hand: it carries the
+    # ticket's OTel attribution as well as the ticket itself.
+    assert seen["env"] == {"EPHOR_TICKET": "DR-1", "OTEL_RESOURCE_ATTRIBUTES": "ephor.ticket=DR-1"}
 
 
 def test_window_name_can_be_overridden(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -521,15 +738,220 @@ def test_start_passes_detached_and_target_through(
     assert result.pane == "%2"
     assert seen["detached"] is True
     assert seen["target_session"] == "work"
-    assert seen["command"] == "claude '/review-pr DR-1'"
+    assert seen["command"] == DROP + "claude '/review-pr DR-1'"
 
 
 def test_agent_invocation_quotes_the_prompt_and_declares_the_ticket() -> None:
     command, env = launcher.agent_invocation("claude", ticket="DR-1", prompt="it's $HOME")
-    assert command == "claude 'it'\"'\"'s $HOME'"
-    assert env == {"EPHOR_PROVIDER": "claude", "EPHOR_TICKET": "DR-1"}
+    assert command == DROP + "claude 'it'\"'\"'s $HOME'"
+    assert env == {
+        "EPHOR_PROVIDER": "claude",
+        "EPHOR_TICKET": "DR-1",
+        "OTEL_RESOURCE_ATTRIBUTES": "ephor.ticket=DR-1",
+    }
     command, env = launcher.agent_invocation("claude", ticket="")
-    assert command == "claude"
+    assert command == DROP + "claude"
     assert env == {"EPHOR_PROVIDER": "claude"}
     with pytest.raises(KeyError):
         launcher.agent_invocation("notanagent", ticket="DR-1")
+
+
+# --- OTel attribution and MCP profiles ------------------------------------------------
+
+
+def test_otel_attributes_append_to_an_existing_value_and_drop_stale_ephor_keys() -> None:
+    value = launcher.otel_resource_attributes(
+        ticket="DR-1",
+        run_id="DR-1.review.10-1",
+        flow="review",
+        existing="service.name=api, ephor.ticket=DR-9,ephor.flow=old,team=core",
+    )
+    assert value == (
+        "service.name=api,team=core,"
+        "ephor.ticket=DR-1,ephor.run_id=DR-1.review.10-1,ephor.flow=review"
+    )
+
+
+def test_otel_attributes_read_the_environment_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment=dev")
+    assert (
+        launcher.otel_resource_attributes(ticket="DR-2")
+        == "deployment.environment=dev,ephor.ticket=DR-2"
+    )
+    monkeypatch.delenv("OTEL_RESOURCE_ATTRIBUTES")
+    assert launcher.otel_resource_attributes(ticket="DR-2") == "ephor.ticket=DR-2"
+    # Nothing of ours to add: the inherited value is left exactly as it was.
+    assert launcher.otel_resource_attributes(ticket="", existing="a=b") == "a=b"
+
+
+def test_otel_values_are_percent_encoded_per_the_spec() -> None:
+    # Space, quote, comma, semicolon, backslash, '%' and '=' all encode; so
+    # does anything outside printable ASCII.
+    assert launcher.otel_escape('a b,c=d;e%"\\é') == "a%20b%2Cc%3Dd%3Be%25%22%5C%C3%A9"
+    assert launcher.otel_escape("DR-1.review.10-1") == "DR-1.review.10-1"
+
+
+def test_agent_invocation_names_the_flow_run_for_otel() -> None:
+    _, env = launcher.agent_invocation(
+        "codex", ticket="DR-1", run_id="DR-1.review.10-1", flow="review"
+    )
+    assert env["OTEL_RESOURCE_ATTRIBUTES"] == (
+        "ephor.ticket=DR-1,ephor.run_id=DR-1.review.10-1,ephor.flow=review"
+    )
+    # Telemetry itself is never switched on by ephor.
+    assert "CLAUDE_CODE_ENABLE_TELEMETRY" not in env
+
+
+def test_a_launch_tells_the_hook_its_run_flow_and_mcp_profile() -> None:
+    _, env = launcher.agent_invocation(
+        "claude",
+        ticket="DR-1",
+        run_id="DR-1.self.review.10-1",
+        flow="self.review",
+        mcp_config="/p/auto.json",
+    )
+    # The flow as given, even one whose name a run id cannot be split on.
+    assert env["EPHOR_FLOW"] == "self.review"
+    assert env["EPHOR_FLOW_RUN"] == "DR-1.self.review.10-1"
+    assert env["EPHOR_MCP_CONFIG"] == "/p/auto.json"
+    assert "ephor.flow=self.review" in env["OTEL_RESOURCE_ATTRIBUTES"]
+
+
+def test_mcp_config_is_appended_after_the_prompt_for_claude_only() -> None:
+    command, env = launcher.agent_invocation(
+        "claude", ticket="DR-1", prompt="/review-pr DR-1", mcp_config="~/profiles/auto.json"
+    )
+    home = str(Path("~").expanduser())
+    # After the prompt: --mcp-config takes any number of values.
+    assert command == (
+        f"{DROP}claude '/review-pr DR-1' --strict-mcp-config --mcp-config {home}/profiles/auto.json"
+    )
+    assert env["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
+    command, env = launcher.agent_invocation("codex", ticket="DR-1", mcp_config="/x.json")
+    assert command == DROP + "codex"
+    assert "ENABLE_CLAUDEAI_MCP_SERVERS" not in env
+
+
+def test_start_passes_the_flow_run_and_mcp_profile_to_the_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    seen: dict[str, Any] = {}
+
+    def fake_window(
+        name: str, cwd: Path, command: str, env: dict[str, str], **_: object
+    ) -> tuple[str, str, str]:
+        seen.update(command=command, env=env)
+        return "@1", "%1", "opened"
+
+    monkeypatch.setattr(launcher, "open_window", fake_window)
+    result = launcher.start(
+        "DR-1",
+        base="main",
+        cwd=repo,
+        prompt="/implement DR-1",
+        extra_env={"EPHOR_FLOW_RUN": "DR-1.impl.3-1"},
+        flow="impl",
+        mcp_config="/etc/auto.json",
+    )
+    assert result.ok is True
+    assert seen["command"].endswith("--strict-mcp-config --mcp-config /etc/auto.json")
+    assert seen["env"]["OTEL_RESOURCE_ATTRIBUTES"] == (
+        "ephor.ticket=DR-1,ephor.run_id=DR-1.impl.3-1,ephor.flow=impl"
+    )
+
+
+# --- tmux format injection (H5) ---------------------------------------------
+
+
+def test_open_window_escapes_formats_in_the_name_and_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """tmux expands ``-n`` and ``-c`` as formats, where ``#(cmd)`` runs ``cmd``."""
+    calls = _capture_run(monkeypatch)
+    hostile = tmp_path / "#(touch pwned)"
+    launcher.open_window("#(id)#{pane_id}", hostile, "sh", {})
+    args = calls[0]
+    assert args[args.index("-n") + 1] == "##(id)##{pane_id}"
+    assert args[args.index("-c") + 1] == str(tmp_path / "##(touch pwned)")
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="tmux not installed")
+def test_open_window_does_not_run_a_command_hidden_in_the_directory_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End to end against a private tmux server: the directory is entered, not run."""
+    sock_dir = tmp_path / "sock"
+    sock_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("TMUX_TMPDIR", str(sock_dir))
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.delenv("TMUX_PANE", raising=False)
+    marker = tmp_path / "PWNED"
+    # No "/" in a directory name, so the payload finds its target through
+    # the environment the tmux server inherits.
+    monkeypatch.setenv("EPHOR_H5_MARKER", str(marker))
+    payload = "#(touch $EPHOR_H5_MARKER)"
+    hostile = tmp_path / payload
+    hostile.mkdir()
+    tmux = ["tmux", "-f", "/dev/null"]
+    subprocess.run([*tmux, "new-session", "-d", "-s", "h5probe", "sleep 30"], check=True)
+    try:
+        window, pane, _ = launcher.open_window(
+            payload, hostile, "sleep 30", {}, detached=True, target_session="h5probe"
+        )
+        assert window is not None
+        time.sleep(1.0)  # #() jobs run asynchronously
+        info = subprocess.run(
+            [*tmux, "display-message", "-p", "-t", pane, "#{pane_current_path}\t#{window_name}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.rstrip("\n")
+        assert info == f"{hostile}\t{payload}"
+        assert not marker.exists()
+    finally:
+        subprocess.run([*tmux, "kill-server"], check=False, capture_output=True)
+
+
+# --- secrets stay out of agents ------------------------------------------------
+
+
+def test_every_agent_launch_unsets_the_tokens_ephor_holds() -> None:
+    command, env = launcher.agent_invocation("claude", ticket="DR-1", prompt="/x")
+    assert command == DROP + "claude /x"
+    assert not set(env) & set(launcher.DEFAULT_ENV_DROP)
+
+
+@pytest.mark.skipif(not shutil.which("env"), reason="no env(1)")
+def test_the_agent_process_really_starts_without_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the launch line through a shell, with a stand-in for the agent binary."""
+    for name in launcher.DEFAULT_ENV_DROP:
+        monkeypatch.setenv(name, "secret")
+    monkeypatch.setenv("KEEP_ME", "yes")
+    command, _ = launcher.agent_invocation("claude", ticket="DR-1")
+    shown = subprocess.run(
+        ["sh", "-c", command.replace("claude", "printenv", 1)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "secret" not in shown
+    assert "KEEP_ME=yes" in shown
+
+
+def test_flows_env_drop_extends_the_defaults(tmp_path: Path) -> None:
+    config_dir = tmp_path / "config"
+    config_dir.mkdir(exist_ok=True)
+    (config_dir / "board.toml").write_text('[flows]\nenv_drop = ["GH_TOKEN", "JIRA_API_TOKEN"]\n')
+    names = launcher.agent_env_drop()
+    assert names == (*launcher.DEFAULT_ENV_DROP, "GH_TOKEN")
+    command, _ = launcher.agent_invocation("codex", ticket="DR-1")
+    assert command == DROP.rstrip() + " -u GH_TOKEN codex"
+
+
+def test_env_drop_must_be_variable_names() -> None:
+    from ephor import board
+
+    config = board.parse({"flows": {"env_drop": ["OK", "not ok"]}})
+    assert any("env_drop must be a list" in e for e in config.flow_errors)

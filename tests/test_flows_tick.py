@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from ephor import board, eventlog, github, jira_api, work_items
+from ephor import board, eventlog, github, jira_api, launcher, work_items
 from ephor.board import BoardConfig
 from ephor.filelock import locked
 from ephor.flows import runners, runs
@@ -166,6 +166,9 @@ class FakeLaunch:
         detached: bool,
         target_session: str,
         extra_env: dict[str, str] | None,
+        mcp_config: str = "",
+        flow: str = "",
+        settings: tuple[str, ...] = (),
     ) -> StartResult:
         self.starts.append(
             {
@@ -179,6 +182,9 @@ class FakeLaunch:
                 "detached": detached,
                 "target_session": target_session,
                 "extra_env": extra_env,
+                "mcp_config": mcp_config,
+                "flow": flow,
+                "settings": settings,
             }
         )
         if self.fail:
@@ -553,7 +559,7 @@ def test_an_approved_start_flow_opens_an_agent_in_the_repo_root(world: World, re
     assert [a.verb for a in result.actions] == ["dispatched"]
     (window,) = world.launch.windows
     assert window["cwd"] == repo
-    assert window["command"] == "claude '/review-pr DR-1'"
+    assert window["command"] == launcher.env_drop_prefix() + "claude '/review-pr DR-1'"
     assert window["env"]["EPHOR_TICKET"] == "DR-1"
     assert window["env"]["EPHOR_PROVIDER"] == "claude"
     assert window["env"]["EPHOR_FLOW_RUN"] == "DR-1.review.10-1"
@@ -687,6 +693,131 @@ def test_max_active_agents_queues_behind_every_working_session(world: World, rep
     assert (run.state, run.block_key) == (RunState.BLOCKED, runs.QUEUED_KEY)
     assert run.reason == "queued: 2/2 agent slots busy"
     assert runs.is_queued(run) and runs.badge(run) == "⧗ review"
+
+
+SECOND = {"name": "second", "on_enter": "Peer Review", "start": "/second {ticket}"}
+
+
+def test_max_awaiting_human_holds_agent_runs_while_the_human_queue_is_full(
+    world: World, repo: Path
+) -> None:
+    config = _config(REVIEW, SECOND, repos={"DR": str(repo)}, max_awaiting_human=2)
+    _approved_review(world, config)
+    # DR-1.second is still awaiting confirmation, but it was already there
+    # when this run was approved: only the sessions waiting on you hold it.
+    second = runs.load("DR-1.second.10-1")
+    assert second is not None and second.state is RunState.AWAITING_CONFIRM
+    world.sessions = [
+        _agent("s1", status="WAITING_PERMISSION"),
+        _agent("s2", status="WAITING_ANSWER"),
+        # Neither of these is waiting on the human.
+        _agent("s3", status="ERROR"),
+        _agent("s4", status="DEAD"),
+    ]
+    world.tick(config, T0 + timedelta(minutes=2))
+    run = runs.load("DR-1.review.10-1")
+    assert run is not None
+    assert (run.state, run.block_key) == (RunState.BLOCKED, "max_awaiting_human")
+    assert run.reason == "human queue full (2/2)"
+    # Blocked, not queued: it ages out on confirm_ttl like any guard's hold.
+    assert not runs.is_queued(run)
+    assert world.launch.windows == []
+    # Logged once, not once a tick.
+    world.tick(config, T0 + timedelta(minutes=3))
+    held = [e for e in _events(eventlog.EventKind.FLOW_BLOCKED) if e.ticket == "DR-1"]
+    assert len(held) == 1
+    # One answer brings the queue under the limit, and the next tick launches.
+    world.sessions[0] = _agent("s1", status="WORKING")
+    world.tick(config, T0 + timedelta(minutes=4))
+    run = runs.load("DR-1.review.10-1")
+    assert run is not None and run.state is RunState.LAUNCHED
+
+
+def test_runs_awaiting_confirmation_do_not_hold_a_run_you_approved(
+    world: World, repo: Path
+) -> None:
+    config = _config(REVIEW, SECOND, repos={"DR": str(repo)}, max_awaiting_human=1)
+    _approved_review(world, config)
+    second = runs.load("DR-1.second.10-1")
+    assert second is not None and second.state is RunState.AWAITING_CONFIRM
+    world.tick(config, T0 + timedelta(minutes=2))
+    run = runs.load("DR-1.review.10-1")
+    assert run is not None and run.state is RunState.LAUNCHED
+
+
+def test_a_confirmation_asked_after_the_approval_still_holds_it(world: World, repo: Path) -> None:
+    config = _config(REVIEW, repos={"DR": str(repo)}, max_awaiting_human=1)
+    _baseline(world, config)
+    _move_to_review(world, config, T0 + timedelta(minutes=1))
+    approved, _ = runs.approve("DR-1.review.10-1", now=T0 + timedelta(minutes=1, seconds=30))
+    assert approved is not None
+    runs.pause()
+    # DR-2 arrives in review after the approval and waits for a yes.
+    world.jira.put("DR-2", "Peer Review", "10")
+    world.tick(config, T0 + timedelta(minutes=2))
+    later = runs.load("DR-2.review.10-0")
+    assert later is not None and later.state is RunState.AWAITING_CONFIRM
+    runs.resume()
+    world.tick(config, T0 + timedelta(minutes=3))
+    run = runs.load("DR-1.review.10-1")
+    assert run is not None
+    assert (run.state, run.block_key) == (RunState.BLOCKED, "max_awaiting_human")
+
+
+def test_max_awaiting_human_is_off_by_default(world: World, repo: Path) -> None:
+    config = _config(REVIEW, repos={"DR": str(repo)}, max_active_agents=10)
+    _approved_review(world, config)
+    world.sessions = [_agent(f"s{n}", status="WAITING_ANSWER") for n in range(5)]
+    world.tick(config, T0 + timedelta(minutes=2))
+    run = runs.load("DR-1.review.10-1")
+    assert run is not None and run.state is RunState.LAUNCHED
+
+
+def test_max_awaiting_human_spares_command_flows(world: World) -> None:
+    config = _config(NOTIFY, max_awaiting_human=1)
+    world.sessions = [_agent(f"s{n}", status="WAITING_ANSWER") for n in range(5)]
+    _baseline(world, config)
+    _move_to_review(world, config, T0 + timedelta(minutes=1))
+    run = runs.load("DR-1.notify.10-1")
+    assert run is not None and run.state is RunState.LAUNCHED
+
+
+def test_max_awaiting_human_blocks_when_the_session_scan_fails(world: World, repo: Path) -> None:
+    config = _config(REVIEW, repos={"DR": str(repo)}, max_awaiting_human=5)
+    _approved_review(world, config)
+
+    def boom() -> list[AgentState]:
+        raise PermissionError("state dir unreadable")
+
+    flows_tick.run(config, deps=replace(world.deps(), sessions=boom), now=T0 + timedelta(minutes=2))
+    run = _only_run()
+    # Unknown never means unmet: an unread scan is not an empty human queue.
+    assert run.state is RunState.BLOCKED and "session scan failed" in run.reason
+    assert world.launch.windows == []
+
+
+def test_max_awaiting_human_does_not_count_the_run_being_judged() -> None:
+    mine = Run(
+        run_id="DR-1.review.10-1",
+        flow="review",
+        ticket="DR-1",
+        trigger="on_enter",
+        generation="10-1",
+        state=RunState.AWAITING_CONFIRM,
+        created_at=runs.iso(T0),
+        updated_at=runs.iso(T0),
+    )
+    assert flows_tick.awaiting_human([], [mine], exclude=mine.run_id) == 0
+    assert flows_tick.awaiting_human([_agent("s", status="WAITING_ANSWER")], [mine]) == 2
+
+
+def test_explain_names_the_human_queue(world: World, repo: Path) -> None:
+    config = _config(REVIEW, repos={"DR": str(repo)}, max_awaiting_human=1)
+    _approved_review(world, config)
+    world.sessions = [_agent("s1", status="WAITING_PERMISSION")]
+    explained = _explain(world, config)
+    assert explained["review"].gate == "human queue"
+    assert explained["review"].detail == "human queue full (1/1)"
 
 
 @pytest.mark.parametrize("how", ["session", "started", "work"])
@@ -1677,6 +1808,26 @@ def test_on_pr_merged_fires_on_the_merge_and_opened_does_not_refire(
     assert len(world.pr_calls) == calls
 
 
+def test_the_tick_journals_merges_and_lane_moves(world: World, repo: Path) -> None:
+    config = _config(SHIPPED, repos={"DR": str(repo)})
+    _pr_baseline(world, config)
+    world.prs["DR-1"] = [_pr(12)]
+    world.tick(config, T0 + timedelta(minutes=5))
+    world.jira.put("DR-1", "Done", "20")
+    world.prs["DR-1"] = [_pr(12, "MERGED")]
+    world.tick(config, T0 + timedelta(minutes=10))
+    (merged,) = _events(eventlog.EventKind.PR_STATE_CHANGED)
+    assert (merged.ticket, merged.detail) == ("DR-1", "#12: OPEN → MERGED")
+    (move,) = _events(eventlog.EventKind.TICKET_TRANSITIONED)
+    assert move.extra is not None
+    assert (move.extra["from_lane"], move.extra["to_lane"]) == ("In Progress", "Done")
+    assert move.extra["previous_at"] == runs.iso(T0 + timedelta(minutes=5))
+    # A dry tick journals nothing.
+    world.prs["DR-1"] = [_pr(12, "MERGED"), _pr(13)]
+    world.tick(config, T0 + timedelta(minutes=20), dry_run=True)
+    assert len(_events(eventlog.EventKind.PR_STATE_CHANGED)) == 1
+
+
 def test_a_done_ticket_with_no_open_pr_is_not_looked_up(world: World, repo: Path) -> None:
     config = _config(SHIPPED, repos={"DR": str(repo)})
     world.jira.put("DR-1", "Done", "20")
@@ -2082,6 +2233,19 @@ def test_an_awaiting_run_whose_flow_changed_expires_before_it_can_be_approved(
     _baseline(world, config)
     _move_to_review(world, config, T0 + timedelta(minutes=1))
     world.tick(_config({**REVIEW, "start": "/implement {ticket}"}), T0 + timedelta(minutes=2))
+    run = _only_run()
+    assert (run.state, run.reason) == (RunState.EXPIRED, flows_tick.FLOW_CHANGED)
+
+
+def test_an_awaiting_run_expires_when_the_flows_default_mcp_config_changes(
+    world: World,
+) -> None:
+    config = _config(REVIEW, mcp_config="/a.json")
+    _baseline(world, config)
+    _move_to_review(world, config, T0 + timedelta(minutes=1))
+    assert _only_run().state is RunState.AWAITING_CONFIRM
+    # The approval would be for an agent with another set of MCP servers.
+    world.tick(_config(REVIEW, mcp_config="/b.json"), T0 + timedelta(minutes=2))
     run = _only_run()
     assert (run.state, run.reason) == (RunState.EXPIRED, flows_tick.FLOW_CHANGED)
 
@@ -2690,8 +2854,33 @@ def test_a_runs_life_is_in_the_event_log(world: World, repo: Path) -> None:
     assert kinds == [
         eventlog.EventKind.FLOW_CREATED,
         eventlog.EventKind.FLOW_APPROVED,
+        # The intent, before the window; then its outcome.
+        eventlog.EventKind.FLOW_LAUNCHING,
         eventlog.EventKind.FLOW_DISPATCHED,
     ]
+    launching, dispatched = _events(eventlog.EventKind.FLOW_LAUNCHING) + _events(
+        eventlog.EventKind.FLOW_DISPATCHED
+    )
+    # One attempt, named the same way on both lines: run id + attempt is the key.
+    assert launching.extra["run_id"] == dispatched.extra["run_id"] == "DR-1.review.10-1"
+    assert launching.extra["attempt"] == dispatched.extra["attempt"] == 1
+    assert launching.extra["run_kind"] == "start"
+
+
+def test_a_failed_launch_leaves_its_intent_and_its_outcome(world: World, repo: Path) -> None:
+    config = _config(REVIEW, repos={"DR": str(repo)})
+    _approved_review(world, config)
+    world.launch.fail = "tmux: no server"
+    world.tick(config, T0 + timedelta(minutes=2))
+    kinds = [e.kind for e in eventlog.read() if e.kind.startswith("flow_") and e.ticket == "DR-1"]
+    assert kinds[-2:] == [eventlog.EventKind.FLOW_LAUNCHING, eventlog.EventKind.FLOW_BLOCKED]
+
+
+def test_a_dry_tick_writes_no_intent(world: World, repo: Path) -> None:
+    config = _config(REVIEW, repos={"DR": str(repo)})
+    _approved_review(world, config)
+    world.tick(config, T0 + timedelta(minutes=2), dry_run=True)
+    assert _events(eventlog.EventKind.FLOW_LAUNCHING) == []
 
 
 def test_an_expiry_is_logged_as_expired(world: World) -> None:

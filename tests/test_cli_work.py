@@ -38,6 +38,37 @@ def test_start_reports_the_branch_and_worktree(
     assert str(tmp_path / "w") in out
 
 
+def test_start_mcp_config_must_exist_and_is_claude_only(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_start(*args: object, **kwargs: object) -> launcher.StartResult:
+        seen.update(kwargs)
+        return launcher.StartResult(True, "created", worktree="w", branch="b", window="@1")
+
+    monkeypatch.setattr(launcher, "start", fake_start)
+    assert main(["start", "DR-1", "--mcp-config", str(tmp_path / "nope.json")]) == 1
+    assert "does not exist" in capsys.readouterr().err
+    assert seen == {}
+
+    profile = tmp_path / "auto.json"
+    profile.write_text("{}")
+    profile.chmod(0o600)
+    assert main(["start", "DR-1", "--mcp-config", str(profile)]) == 0
+    assert seen["mcp_config"] == str(profile.resolve())
+
+    assert main(["start", "DR-1", "--provider", "codex", "--mcp-config", str(profile)]) == 0
+    assert "ignored for provider 'codex'" in capsys.readouterr().err
+    assert seen["mcp_config"] == ""
+
+    # A profile for an agent that will not be launched is a mistake, not a no-op.
+    seen.clear()
+    assert main(["start", "DR-1", "--no-agent", "--mcp-config", str(profile)]) == 2
+    assert "--no-agent launches no agent" in capsys.readouterr().err
+    assert seen == {}
+
+
 def test_resume_needs_an_unambiguous_session(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["resume", "nosuch"]) == 1
     assert "no session matching" in capsys.readouterr().err
@@ -92,3 +123,35 @@ def test_parse_duration() -> None:
     assert _parse_duration("1w") == 604800
     assert _parse_duration("nope") is None
     assert _parse_duration(None) is None
+
+
+def test_start_sandbox_and_settings_merge_and_refuse_a_missing_file(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_start(*args: object, **kwargs: object) -> launcher.StartResult:
+        seen.update(kwargs)
+        return launcher.StartResult(True, "created", worktree="w", branch="b", window="@1")
+
+    monkeypatch.setattr(launcher, "start", fake_start)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert main(["start", "DR-1", "--sandbox"]) == 1
+    assert "sandbox.json does not exist" in capsys.readouterr().err
+    assert seen == {}
+
+    sandbox = tmp_path / ".claude" / "settings-profiles" / "sandbox.json"
+    sandbox.parent.mkdir(parents=True)
+    sandbox.write_text('{"sandbox": {"enabled": true}}')
+    sandbox.chmod(0o600)
+    extra = tmp_path / "extra.json"
+    extra.write_text("{}")
+    extra.chmod(0o600)
+    assert main(["start", "DR-1", "--sandbox", "--settings", str(extra)]) == 0
+    assert seen["settings"] == [str(sandbox.resolve()), str(extra.resolve())]
+
+    seen.clear()
+    assert main(["start", "DR-1", "--provider", "codex", "--sandbox"]) == 0
+    assert "ignored for provider 'codex'" in capsys.readouterr().err
+    assert seen["settings"] == []
+    assert main(["start", "DR-1", "--no-agent", "--sandbox"]) == 2

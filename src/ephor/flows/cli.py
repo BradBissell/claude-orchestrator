@@ -579,6 +579,7 @@ def cmd_check() -> int:
                     ("from", list(rule.from_statuses)),
                     ("jql", rule.jql),
                     ("repo", rule.repo),
+                    ("mcp_config", board.effective_mcp_config(rule, config.flows)),
                 )
                 if value
             )
@@ -588,6 +589,9 @@ def cmd_check() -> int:
             )
     for warning in check_warnings(config):
         print(f"  warn: {warning}")
+    for problem in mcp_config_problems(config):
+        print(f"  error: {problem}")
+        status = 1
     # Before the Jira probe, which can end the check early.
     if runs.is_paused():
         print("flows: PAUSED — `ephor flows resume` to dispatch again")
@@ -623,6 +627,39 @@ def cmd_check() -> int:
             else:
                 print(f"jira: flow {rule.name}: jql ok")
     return status
+
+
+def mcp_config_problems(config: board.BoardConfig) -> list[str]:
+    """Each ``mcp_config`` a claude flow would launch with that it may not use.
+
+    Missing, not a regular file, not yours, or writable by others
+    (:func:`ephor.profiles.file_problem`).
+
+    An error in ``flows check`` (the run would fail at launch: ephor never
+    falls back to the agent's full set of MCP servers), a warning in
+    ``ephor doctor``. Not a board.toml error, because a profile created
+    after the board must not invalidate the board in between.
+    """
+    from ephor import profiles
+    from ephor.launcher import supports_mcp_config, supports_settings
+
+    found: list[str] = []
+    for rule in config.rules:
+        path = board.effective_mcp_config(rule, config.flows)
+        if not path or not supports_mcp_config(rule.provider):
+            continue
+        problem = profiles.file_problem(path)
+        if problem:
+            found.append(
+                f"[[flow]] {rule.name}: mcp_config {problem} — its runs would fail at launch"
+            )
+    for rule in config.rules:
+        if not supports_settings(rule.provider):
+            continue
+        _, problem = profiles.settings_json(board.effective_settings(rule, config.flows))
+        if problem:
+            found.append(f"[[flow]] {rule.name}: {problem} — its runs would fail at launch")
+    return found
 
 
 def check_warnings(config: board.BoardConfig) -> list[str]:

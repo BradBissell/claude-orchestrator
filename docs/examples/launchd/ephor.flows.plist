@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  ~/Library/LaunchAgents/ephor.flows.plist
+
+  macOS equivalent of docs/examples/systemd/ephor-flows.{service,timer}: one
+  flows tick every minute while you are logged in. See docs/flows.md.
+
+  Jira credentials live in a 0600 file, one KEY=VALUE per line:
+    EPHOR_JIRA_URL=https://example.atlassian.net
+    EPHOR_JIRA_EMAIL=you@example.com
+    EPHOR_JIRA_TOKEN=...
+
+  launchd expands neither ~ nor $HOME in this file: replace YOU below (PATH
+  and the log paths) with your user name. $HOME inside the sh -c string is
+  fine — the shell expands that one.
+
+    plutil -lint ~/Library/LaunchAgents/ephor.flows.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ephor.flows.plist
+    launchctl kickstart -k gui/$(id -u)/ephor.flows    # run one tick now
+    launchctl bootout gui/$(id -u)/ephor.flows         # stop and unload
+
+  Set [flows] tmux_session in board.toml: a tick started by launchd has no
+  tmux client of its own to open windows next to.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>ephor.flows</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>set -a; . "$HOME/.config/ephor/flows.env"; set +a; exec ephor flows tick</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- Must reach ephor, gh, tmux and the agent CLIs a flow may start.
+         /opt/homebrew/bin is Homebrew on Apple Silicon; /usr/local/bin on Intel.
+         Add the directory `command -v ephor` prints if it is elsewhere. -->
+    <key>PATH</key>
+    <string>/Users/YOU/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+
+  <!-- Every 60 s, like OnUnitActiveSec=1min; RunAtLoad starts one at login. -->
+  <key>StartInterval</key>
+  <integer>60</integer>
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/Users/YOU/Library/Logs/ephor-flows.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOU/Library/Logs/ephor-flows.log</string>
+</dict>
+</plist>

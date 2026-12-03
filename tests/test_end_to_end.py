@@ -18,13 +18,16 @@ from ephor.config import hook_handler_path
 
 
 def _required_tools_present() -> bool:
-    return all(shutil.which(t) for t in ("bash", "jq", "flock"))
+    # flock(1) or perl: macOS has no flock and the handler locks through perl.
+    return all(shutil.which(t) for t in ("bash", "jq")) and bool(
+        shutil.which("flock") or shutil.which("perl")
+    )
 
 
 @pytest.fixture(autouse=True)
 def _skip_if_tools_missing() -> None:
     if not _required_tools_present():
-        pytest.skip("requires bash + jq + flock on PATH")
+        pytest.skip("requires bash + jq + (flock or perl) on PATH")
 
 
 def test_full_pipeline(

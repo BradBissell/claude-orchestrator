@@ -24,10 +24,13 @@ everything else.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import shlex
 import subprocess
+import urllib.parse
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,7 +41,10 @@ _TIMEOUT_SEC = 20.0
 _TICKET_RE = re.compile(r"^[A-Z][A-Z0-9]{1,9}-\d{1,7}$")
 # tmux reads ``:`` and ``.`` inside a target as window/pane separators, so a
 # session name carrying either would silently address something else.
-_TMUX_SESSION_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_@+=-]{0,63}$")
+_TMUX_SESSION_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_@+=-]{0,63}")
+# The hook admits only these characters to a session id; the first may not
+# be "-", which the agent CLI would read as an option.
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
 
 
 @dataclass(frozen=True)
@@ -297,9 +303,21 @@ def link_env_files(root: Path, target: Path) -> int:
     return linked
 
 
+def tmux_literal(value: str) -> str:
+    """``value`` escaped so tmux reads it literally where it expands formats.
+
+    ``new-window`` runs its ``-n`` name and ``-c`` directory through the
+    format expander, and in a format ``#(cmd)`` *runs* ``cmd`` — so a
+    repository directory named ``#(curl … | sh)`` would execute on ``ephor
+    start`` or ``ephor resume``, before any agent (or sandbox) exists. ``##``
+    is tmux's escape for a literal ``#``.
+    """
+    return value.replace("#", "##")
+
+
 def valid_tmux_session(name: str) -> bool:
     """True when ``name`` is usable as ``-t <name>:`` without tmux misreading it."""
-    return bool(_TMUX_SESSION_RE.match(name or ""))
+    return bool(_TMUX_SESSION_RE.fullmatch(name or ""))
 
 
 def open_window(
@@ -347,7 +365,8 @@ def open_window(
         args.append("-d")
     if target_session:
         args.extend(["-t", f"={target_session}:"])
-    args.extend(["-n", name, "-c", str(cwd), full])
+    # Both are format-expanded by tmux (see tmux_literal); the command is not.
+    args.extend(["-n", tmux_literal(name), "-c", tmux_literal(str(cwd)), full])
     code, out, err = _run(args)
     if code != 0:
         return None, "", f"tmux new-window failed: {err or 'unknown error'}"
@@ -360,20 +379,212 @@ def open_window(
     return window, pane.strip(), f"opened tmux window {where.strip() or window}"
 
 
-def agent_invocation(provider: str, *, ticket: str, prompt: str = "") -> tuple[str, dict[str, str]]:
+# --- OpenTelemetry attribution ------------------------------------------------
+#
+# Claude Code (and anything else built on an OTel SDK) reads extra resource
+# attributes from OTEL_RESOURCE_ATTRIBUTES and stamps them on every metric and
+# event it exports. ephor never turns telemetry on — that is the user's
+# CLAUDE_CODE_ENABLE_TELEMETRY plus their exporter settings — but when it is
+# on, an agent ephor launched carries the ticket (and the flow run) it was
+# launched for, which is what turns the collector's token counts into cost
+# per ticket without any join on ephor's side.
+
+OTEL_ATTRS_ENV = "OTEL_RESOURCE_ATTRIBUTES"
+# Our keys live under one prefix, so an inherited value can be cleaned of a
+# parent launch's attributes (an `ephor start` run from inside an agent that
+# ephor itself started) without touching anybody else's.
+_OTEL_PREFIX = "ephor."
+# W3C baggage-octet: printable ASCII except space, '"', ',', ';' and '\'.
+# '%' and '=' are encoded too, so a value always decodes back unambiguously.
+_OTEL_SAFE = "".join(
+    chr(c) for c in range(0x21, 0x7F) if chr(c) not in {'"', ",", ";", "\\", "%", "="}
+)
+
+
+def otel_escape(value: str) -> str:
+    """``value`` percent-encoded the way the OTel spec asks of a resource attribute value."""
+    return urllib.parse.quote(value, safe=_OTEL_SAFE)
+
+
+def otel_resource_attributes(
+    *, ticket: str, run_id: str = "", flow: str = "", existing: str | None = None
+) -> str:
+    """``OTEL_RESOURCE_ATTRIBUTES`` for an agent ephor launches: what it had, plus ours.
+
+    ``existing`` defaults to ephor's own environment — the closest thing
+    to what the new window would otherwise inherit. Its entries are kept in
+    order, except ``ephor.*`` ones, which describe some *other* launch (an
+    ``ephor start`` run from inside an ephor-launched agent inherits that
+    agent's) and would make two ``ephor.ticket`` keys. "" when there is
+    nothing to say.
+    """
+    raw = os.environ.get(OTEL_ATTRS_ENV, "") if existing is None else existing
+    kept = [
+        entry.strip()
+        for entry in raw.split(",")
+        if entry.strip() and not entry.split("=", 1)[0].strip().startswith(_OTEL_PREFIX)
+    ]
+    ours = [
+        f"{_OTEL_PREFIX}{key}={otel_escape(value)}"
+        for key, value in (("ticket", ticket), ("run_id", run_id), ("flow", flow))
+        if value
+    ]
+    if not ours:
+        return raw
+    return ",".join([*kept, *ours])
+
+
+def _otel_env(ticket: str, run_id: str = "", flow: str = "") -> dict[str, str]:
+    value = otel_resource_attributes(ticket=ticket, run_id=run_id, flow=flow)
+    return {OTEL_ATTRS_ENV: value} if value and (ticket or run_id or flow) else {}
+
+
+# --- MCP profiles -------------------------------------------------------------
+#
+# An autonomous agent does not need every MCP server the interactive one has.
+# A profile is a Claude Code --mcp-config file; --strict-mcp-config makes it
+# the *only* source of servers, and ENABLE_CLAUDEAI_MCP_SERVERS=false keeps
+# the claude.ai connectors out too. Claude only: other agents have no such
+# flags, and callers warn rather than pass them something they would reject.
+
+MCP_PROVIDERS = frozenset({"claude"})
+# Where a launch tells the hook which settings files it merged (a JSON list),
+# so the session's state file carries them for resume.
+SETTINGS_ENV = "EPHOR_SETTINGS_PROFILES"
+
+
+def supports_mcp_config(provider: str) -> bool:
+    """True when ``provider`` takes ``--strict-mcp-config --mcp-config``."""
+    return provider in MCP_PROVIDERS
+
+
+# Settings profiles (--settings): Claude Code only, like MCP profiles. See
+# ephor.profiles for how several files become the one value claude takes.
+SETTINGS_PROVIDERS = frozenset({"claude"})
+
+
+def supports_settings(provider: str) -> bool:
+    """True when ``provider`` takes ``--settings``."""
+    return provider in SETTINGS_PROVIDERS
+
+
+def agent_invocation(
+    provider: str,
+    *,
+    ticket: str,
+    prompt: str = "",
+    run_id: str = "",
+    flow: str = "",
+    mcp_config: str = "",
+    settings: Sequence[str] = (),
+) -> tuple[str, dict[str, str]]:
     """The command line and environment that launch ``provider`` on ``ticket``.
 
     Shared by :func:`start` and by callers that open an agent window without
     a worktree (a flow running in a repo root), so there is one place that
     decides how a prompt is quoted and which variables the hook will read.
     Raises KeyError for an unknown provider, like :func:`get_provider`.
+
+    The environment also carries ``OTEL_RESOURCE_ATTRIBUTES`` with the
+    ticket (and the flow run, for a flow), appended to whatever ephor's own
+    environment had. ``mcp_config`` (a path) narrows a claude agent to that
+    MCP profile and is ignored for every other provider — callers that let
+    a user ask for it say so. The prompt goes *before* the MCP flags:
+    ``--mcp-config`` takes any number of values and would swallow it.
+
+    ``settings`` (paths) are merged into one ``--settings '<json>'`` for
+    claude, also after the prompt, and ignored for every other provider.
+    Raises ValueError when one of them is missing, unsafe or not JSON — a
+    profile is never silently dropped.
     """
     agent = get_provider(provider)
     command = f"{agent.binary} {shlex.quote(prompt)}" if prompt else agent.binary
-    env = {"EPHOR_PROVIDER": agent.name}
+    return _with_launch_env(agent.name, command, ticket, run_id, flow, mcp_config, settings)
+
+
+def _with_launch_env(
+    provider: str,
+    command: str,
+    ticket: str,
+    run_id: str,
+    flow: str,
+    mcp_config: str,
+    settings: Sequence[str] = (),
+) -> tuple[str, dict[str, str]]:
+    """``command`` with the MCP flags appended, and the environment of a launch.
+
+    The run, flow and MCP profile also go into the environment as
+    ``EPHOR_FLOW_RUN`` / ``EPHOR_FLOW`` / ``EPHOR_MCP_CONFIG``: the hook writes
+    them into the session's state file, which is how :func:`resume` later
+    starts the session the way it was launched. The command starts with
+    :func:`env_drop_prefix`, so the agent never inherits ephor's tokens.
+    """
+    env = {"EPHOR_PROVIDER": provider}
     if ticket:
         env["EPHOR_TICKET"] = ticket
-    return command, env
+    if run_id:
+        env["EPHOR_FLOW_RUN"] = run_id
+    if flow:
+        env["EPHOR_FLOW"] = flow
+    env.update(_otel_env(ticket, run_id, flow))
+    if settings and supports_settings(provider):
+        from ephor import profiles
+
+        merged, problem = profiles.settings_json(settings)
+        if problem:
+            raise ValueError(problem)
+        # Before the MCP flags, which take any number of values.
+        command = f"{command} --settings {shlex.quote(merged)}"
+        paths = [str(Path(p).expanduser()) for p in settings]
+        env[SETTINGS_ENV] = json.dumps(paths, separators=(",", ":"))
+    if mcp_config and supports_mcp_config(provider):
+        path = str(Path(mcp_config).expanduser())
+        command = f"{command} --strict-mcp-config --mcp-config {shlex.quote(path)}"
+        env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
+        env["EPHOR_MCP_CONFIG"] = path
+    return f"{env_drop_prefix()}{command}", env
+
+
+# --- secrets the agent does not get --------------------------------------------
+#
+# An agent window inherits the tmux server's global environment, which holds
+# whatever the shell that started tmux exported — typically the Jira token
+# ephor's own Jira reads use. The agent has no business with it (and anything
+# that prompt-injects the agent would have it too), so every agent launch
+# unsets these. `command =` flows and `ephor start --no-agent` shells are
+# yours, not an agent's, and keep them.
+
+DEFAULT_ENV_DROP: tuple[str, ...] = (
+    "EPHOR_JIRA_TOKEN",
+    "JIRA_API_TOKEN",
+    "ATLASSIAN_API_TOKEN",
+    "CONFLUENCE_API_TOKEN",
+    "EPHOR_NOTIFY_TOKEN",
+    "EPHOR_NOTIFY_URL",
+)
+
+
+def agent_env_drop() -> tuple[str, ...]:
+    """The variables an agent launch unsets: the defaults plus ``[flows] env_drop``."""
+    from ephor import board  # board imports this module
+
+    extra: tuple[str, ...] = ()
+    config = board.load()
+    if config is not None:
+        extra = config.flows.env_drop
+    return tuple(dict.fromkeys((*DEFAULT_ENV_DROP, *extra)))
+
+
+def env_drop_prefix() -> str:
+    """``env -u NAME …`` (with a trailing space) for the front of an agent command.
+
+    Inside the window's ``exec env K=V …``, so the agent process starts
+    without them whatever tmux's global environment holds.
+    """
+    names = agent_env_drop()
+    if not names:
+        return ""
+    return "env " + " ".join(f"-u {shlex.quote(n)}" for n in names) + " "
 
 
 def start(
@@ -390,6 +601,9 @@ def start(
     detached: bool = False,
     target_session: str = "",
     extra_env: dict[str, str] | None = None,
+    mcp_config: str = "",
+    flow: str = "",
+    settings: Sequence[str] = (),
 ) -> StartResult:
     """Create the worktree, open the window, launch the agent, record the work.
 
@@ -400,7 +614,11 @@ def start(
     ``detached`` and ``target_session`` pass through to :func:`open_window`;
     both default to the interactive behaviour ``ephor start`` has always had.
     ``extra_env`` is added to the window's environment — the flows tick uses
-    it to hand an agent its run id and payload file.
+    it to hand an agent its run id and payload file, and the run id (with
+    ``flow``, the flow that made it) also goes into the agent's OTel
+    resource attributes. ``mcp_config`` and ``settings`` are
+    :func:`agent_invocation`'s; a settings file that cannot be used fails the
+    start before any worktree is made.
     """
     ticket = normalize_ticket(ticket_raw)
     if ticket is None:
@@ -417,6 +635,13 @@ def start(
     except (KeyError, ValueError):
         return StartResult(False, f"unknown provider {provider!r}")
 
+    if launch_agent and settings and supports_settings(agent.name):
+        from ephor import profiles
+
+        _, problem = profiles.settings_json(settings)
+        if problem:
+            return StartResult(False, problem)
+
     if dry_run:
         planned = worktree_path(root, ticket)
         what = agent.binary if launch_agent else "a shell"
@@ -432,13 +657,26 @@ def start(
         return StartResult(False, message)
     link_env_files(root, target)
 
+    flow_run = (extra_env or {}).get("EPHOR_FLOW_RUN", "")
     if launch_agent:
-        command, env = agent_invocation(agent.name, ticket=ticket, prompt=prompt)
+        try:
+            command, env = agent_invocation(
+                agent.name,
+                ticket=ticket,
+                prompt=prompt,
+                run_id=flow_run,
+                flow=flow,
+                mcp_config=mcp_config,
+                settings=settings,
+            )
+        except ValueError as exc:  # a settings file changed under us
+            return StartResult(False, str(exc), worktree=str(target))
     else:
         # A login shell, so the operator lands in their normal environment
-        # with EPHOR_TICKET already exported for whatever they start by hand.
+        # with EPHOR_TICKET (and the OTel attribution) already exported for
+        # whatever they start by hand.
         command = os.environ.get("SHELL") or "/bin/sh"
-        env = {"EPHOR_TICKET": ticket}
+        env = {"EPHOR_TICKET": ticket, **_otel_env(ticket)}
     if extra_env:
         env = {**extra_env, **env}
     window, pane, window_message = open_window(
@@ -462,7 +700,6 @@ def start(
     )
     # A flow's launch carries its run id, so a later tick that lost the
     # launched write can still find the agent this attempt started.
-    flow_run = (extra_env or {}).get("EPHOR_FLOW_RUN", "")
     eventlog.append(
         eventlog.EventKind.SESSION_STARTED,
         ticket=ticket,
@@ -526,12 +763,29 @@ def resume(
     cwd: str,
     ticket: str = "",
     name: str = "",
+    mcp_config: str = "",
+    run_id: str = "",
+    flow: str = "",
+    trusted_profiles: Iterable[str] = (),
+    settings: Sequence[str] = (),
 ) -> StartResult:
     """Reopen a finished session in a new tmux window, in its original cwd.
 
     Every provider that can resume takes the session id behind a flag it
     already declares in :mod:`ephor.providers`; the ones that cannot are told
     so plainly rather than launched into a fresh, confusingly-empty session.
+
+    ``mcp_config``, ``run_id`` and ``flow`` are what the session was launched
+    with (its state file keeps them): a session launched on an MCP profile
+    resumes on it — never widened to every server — and keeps its OTel tags.
+    A profile that is gone refuses the resume rather than drop it.
+
+    The state file is writable by the agent it describes, so the profile is
+    replayed only when it is one ``board.toml`` names now or one the caller
+    passes in ``trusted_profiles`` (``ephor resume --mcp-config``), and only
+    when it passes :func:`ephor.profiles.file_problem`. The session and run
+    ids must have their usual shapes; a session id starting with ``-`` would
+    reach the agent CLI as an option.
     """
     try:
         agent = get_provider(provider)
@@ -543,10 +797,48 @@ def resume(
     if not target.is_dir():
         return StartResult(False, f"{cwd} no longer exists")
 
-    command = f"{agent.binary} {agent.resume_flags[0]} {shlex.quote(session_id)}"
-    env = {"EPHOR_PROVIDER": agent.name}
-    if ticket:
-        env["EPHOR_TICKET"] = ticket
+    # Everything below comes from the session's state file, which the agent
+    # itself can write: each value is a claim to check, not a fact.
+    if not _SESSION_ID_RE.fullmatch(session_id or ""):
+        return StartResult(False, f"refusing to resume: {session_id!r} is not a session id")
+    if run_id:
+        from ephor.flows.runs import valid_run_id
+
+        if not valid_run_id(run_id):
+            return StartResult(False, f"refusing to resume: {run_id!r} is not a flow run id")
+    from ephor import profiles
+
+    allowed = profiles.configured() | set(trusted_profiles)
+    if mcp_config and supports_mcp_config(agent.name):
+        problem = profiles.resume_problem(mcp_config, allowed)
+        if problem:
+            return StartResult(
+                False,
+                f"refusing to resume: the session was launched on MCP profile {mcp_config}, "
+                f"but {problem}",
+            )
+    if settings and supports_settings(agent.name):
+        for path in settings:
+            problem = profiles.resume_problem(path, allowed | {profiles.SANDBOX_PROFILE})
+            if problem:
+                return StartResult(
+                    False,
+                    f"refusing to resume: the session was launched with settings {path}, "
+                    f"but {problem}",
+                )
+
+    try:
+        command, env = _with_launch_env(
+            agent.name,
+            f"{agent.binary} {agent.resume_flags[0]} {shlex.quote(session_id)}",
+            ticket,
+            run_id,
+            flow,
+            mcp_config,
+            settings,
+        )
+    except ValueError as exc:
+        return StartResult(False, f"refusing to resume: {exc}")
     window, pane, message = open_window(name or ticket or agent.name, target, command, env)
     if window is None:
         return StartResult(False, message, worktree=str(target))

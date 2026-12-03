@@ -11,8 +11,9 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ephor import __version__
@@ -25,7 +26,20 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from rich.table import Table
 
     from ephor.audit import SessionAudit, Summary
+    from ephor.review_findings import FindingStats
     from ephor.state.models import AgentState
+    from ephor.weekly import Report as WeeklyReport
+
+# `ephor work close-reason` choices; ephor.weekly.CLOSE_REASONS, spelled out
+# here so building the parser does not import the metrics module.
+_CLOSE_REASONS = (
+    "wrong-approach",
+    "superseded",
+    "abandoned",
+    "design-rejected",
+    "exploration",
+    "agent-output",
+)
 
 # --provider choices: each supported agent, plus "all" for bulk operations.
 _PROVIDER_CHOICES = (*PROVIDER_ORDER, "all")
@@ -100,6 +114,27 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Open the window on a plain shell instead of launching the agent",
     )
     start_p.add_argument(
+        "--mcp-config",
+        default="",
+        metavar="PATH",
+        help="claude only: launch with this MCP profile and no other MCP servers "
+        "(--strict-mcp-config, claude.ai connectors off)",
+    )
+    start_p.add_argument(
+        "--settings",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="claude only, repeatable: merge these Claude Code settings files (later wins) "
+        "and launch with the result as --settings",
+    )
+    start_p.add_argument(
+        "--sandbox",
+        action="store_true",
+        help="claude only: add ~/.claude/settings-profiles/sandbox.json to --settings "
+        "(first, so later --settings win)",
+    )
+    start_p.add_argument(
         "--dry-run", action="store_true", help="Show what would happen; touch nothing"
     )
 
@@ -107,6 +142,21 @@ def _build_parser() -> argparse.ArgumentParser:
         "resume", help="Reopen a finished session in a new tmux window, in its original cwd"
     )
     resume_p.add_argument("sid", help="Session id (a unique prefix is enough)")
+    resume_p.add_argument(
+        "--mcp-config",
+        default="",
+        metavar="PATH",
+        help="Trust this MCP profile when the session recorded it "
+        "(board.toml's profiles are always trusted)",
+    )
+    resume_p.add_argument(
+        "--settings",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Repeatable: trust this settings file when the session recorded it "
+        "(board.toml's and the sandbox profile are always trusted)",
+    )
 
     log_p = subparsers.add_parser("log", help="Replay logged session and work events")
     log_p.add_argument("ticket", nargs="?", default=None, help="Only this ticket's events")
@@ -134,10 +184,41 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Ask a model whether merged work met its ticket (spends money; merged PRs only)",
     )
+    audit_p.add_argument(
+        "--weekly",
+        action="store_true",
+        help="Factory metrics per ISO week: Done tickets, lead/cycle time, human wait, "
+        "agent success, rework, $ per Done ticket, review findings",
+    )
+    audit_p.add_argument(
+        "--weeks", type=int, default=None, help="With --weekly: how many weeks (default: 4)"
+    )
+    audit_p.add_argument("--json", action="store_true", help="With --weekly: emit JSON")
+    audit_p.add_argument(
+        "--wait-cap",
+        default=None,
+        help="With --weekly: count one session wait as at most this long, e.g. 4h, 1d; "
+        "'off' for no cap (default: 8h)",
+    )
+
+    attention_p = subparsers.add_parser(
+        "attention", help="Everything waiting on you, best first, with where to go for each"
+    )
+    attention_p.add_argument("--json", action="store_true", help="Emit JSON")
 
     work_p = subparsers.add_parser("work", help="List work items — ticket, PR, CI, Jira status")
     work_p.add_argument(
         "--prune", action="store_true", help="Drop records untouched for 30 days and exit"
+    )
+    work_sub = work_p.add_subparsers(dest="work_command", metavar="<command>")
+    reason_p = work_sub.add_parser(
+        "close-reason",
+        help="Record why a ticket's PR was closed without merging (for `ephor audit --weekly`)",
+    )
+    reason_p.add_argument("ticket", help="Jira key, e.g. DR-123")
+    reason_p.add_argument("reason", choices=_CLOSE_REASONS, help="Why it closed")
+    reason_p.add_argument(
+        "--pr", type=int, default=0, help="The PR it applies to (default: the ticket's PRs)"
     )
 
     title_p = subparsers.add_parser(
@@ -288,9 +369,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             window_name=args.name,
             launch_agent=not args.no_agent,
             dry_run=bool(args.dry_run),
+            mcp_config=args.mcp_config,
+            settings=args.settings,
+            sandbox=bool(args.sandbox),
         )
     if args.command == "resume":
-        return _cmd_resume(args.sid)
+        return _cmd_resume(args.sid, mcp_config=args.mcp_config, settings=args.settings)
     if args.command == "log":
         return _cmd_log(
             ticket=args.ticket,
@@ -299,8 +383,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             limit=args.limit,
         )
     if args.command == "work":
+        if getattr(args, "work_command", None) == "close-reason":
+            return _cmd_close_reason(args.ticket, args.reason, pr=args.pr)
         return _cmd_work(prune=bool(args.prune))
+    if args.command == "attention":
+        return _cmd_attention(as_json=bool(args.json))
+    if args.command == "audit" and args.weekly:
+        return _cmd_audit_weekly(
+            weeks=4 if args.weeks is None else args.weeks,
+            as_json=bool(args.json),
+            wait_cap=args.wait_cap or "8h",
+        )
     if args.command == "audit":
+        stray = [
+            flag
+            for flag, given in (
+                ("--json", args.json),
+                ("--weeks", args.weeks is not None),
+                ("--wait-cap", args.wait_cap is not None),
+            )
+            if given
+        ]
+        if stray:
+            print(f"ephor: {', '.join(stray)} only apply with --weekly", file=sys.stderr)
+            return 2
         return _cmd_audit(
             ticket=args.ticket,
             since=args.since,
@@ -347,6 +453,24 @@ def main(argv: Sequence[str] | None = None) -> int:
 # --- list ------------------------------------------------------------------
 
 
+def _inert(value: object, width: int = 0) -> str:
+    """Untrusted text for a Rich console: control characters out, markup escaped.
+
+    State files, the event log and the findings log are written by agents
+    (or by anything that can write as you). A value printed as-is can carry
+    a terminal escape sequence (ESC, C0/C1, OSC 8 links, title changes) or
+    Rich markup — ``[/bold]`` crashes the render, ``[link=…]`` makes a
+    clickable link. ``width`` left-justifies before escaping, so the padding
+    counts what is shown.
+    """
+    from rich.markup import escape
+
+    from ephor.flows import printable
+
+    text = printable(str(value))
+    return escape(text.ljust(width) if width else text)
+
+
 def _cmd_list() -> int:
     """Print a rich table of all known sessions."""
     from rich.console import Console
@@ -377,14 +501,14 @@ def _cmd_list() -> int:
         err_cell = f"[red]{a.error_count}[/]" if a.error_count else "0"
         table.add_row(
             status_cell,
-            a.provider or "-",
-            a.project_name or "-",
+            _inert(a.provider or "-"),
+            _inert(a.project_name or "-"),
             age,
-            a.last_event,
+            _inert(a.last_event),
             str(a.tool_count),
             err_cell,
-            a.cwd,
-            a.session_id[:8],
+            _inert(a.cwd),
+            _inert(a.session_id[:8]),
         )
 
     console.print(table)
@@ -632,7 +756,7 @@ def _cmd_uninstall(*, dry_run: bool, restore_backup: bool, provider: str) -> int
 
 
 def _cmd_refresh_tmux() -> int:
-    """Scan tmux + /proc to backfill tmux mappings on existing state files."""
+    """Scan tmux + the process tree to backfill tmux mappings on existing state files."""
     from ephor.config import state_dir
     from ephor.tmux.discover import discover_panes, enrich_state_files
 
@@ -725,6 +849,89 @@ def _cmd_title(raw_title: str, *, clear: bool, session: str | None) -> int:
 # --- doctor ---------------------------------------------------------------
 
 
+def _hook_handler_path_dirs(handler: Path) -> list[str]:
+    """The PATH the hook handler resets itself to, read from the script."""
+    import re
+
+    try:
+        text = handler.read_text()
+    except OSError:
+        return []
+    m = re.search(r'^PATH="([^"]*)"$', text, re.MULTILINE)
+    return [d for d in m.group(1).split(":") if d] if m else []
+
+
+def _doctor_tool_checks(
+    *,
+    macos: bool,
+    which: Callable[..., str | None],
+    hook_path: list[str],
+) -> list[tuple[str, str, str]]:
+    """(level, label, detail) rows for the tools the hook handler and the
+    process lookups need. ``which`` is ``shutil.which``; ``hook_path`` is the
+    PATH the handler runs with (it resets its own, so a tool found only on
+    yours would still be missing there)."""
+    rows: list[tuple[str, str, str]] = []
+    hook_search = ":".join(hook_path) if hook_path else None
+
+    for tool in ("bash", "jq"):
+        if not which(tool):
+            rows.append(("fail", f"{tool} not on PATH", "hook handler will fail-open silently"))
+        elif hook_search is not None and not which(tool, path=hook_search):
+            rows.append(
+                (
+                    "fail",
+                    f"{tool} not on the hook handler's PATH",
+                    f"it searches {hook_search}; install {tool} there "
+                    "(e.g. Homebrew) or symlink it into /usr/local/bin",
+                )
+            )
+        else:
+            rows.append(("ok", f"{tool} on PATH", ""))
+
+    # The per-session lock: flock(1) where util-linux has it, else perl's
+    # flock(2) (macOS ships perl), else a best-effort pid file.
+    if which("flock"):
+        rows.append(("ok", "flock on PATH", ""))
+    elif which("perl"):
+        if macos:
+            rows.append(("ok", "session lock: perl flock(2)", "macOS has no flock(1)"))
+        else:
+            rows.append(
+                (
+                    "warn",
+                    "flock not on PATH",
+                    "hook handler locks through perl instead (util-linux)",
+                )
+            )
+    else:
+        rows.append(
+            (
+                "warn",
+                "neither flock nor perl on PATH",
+                "hook handler falls back to a pid-file lock; concurrent events may race",
+            )
+        )
+
+    if macos:
+        # No /proc: process facts come from ps and lsof.
+        if which("ps") or os.access("/bin/ps", os.X_OK):
+            rows.append(("ok", "ps available", ""))
+        else:
+            rows.append(("fail", "ps not found", "agent pid and pane lookups will be empty"))
+        if which("lsof") or os.access("/usr/sbin/lsof", os.X_OK):
+            rows.append(("ok", "lsof available", ""))
+        else:
+            rows.append(("warn", "lsof not found", "pane rediscovery can't read agent cwds"))
+        if which("osascript") or which("terminal-notifier"):
+            rows.append(("ok", "desktop notifications: osascript", ""))
+        else:
+            rows.append(("warn", "no osascript or terminal-notifier", "no desktop notifications"))
+    elif not os.path.exists("/proc/self/status"):
+        rows.append(("warn", "/proc not mounted", "agent pid and pane lookups will use ps"))
+    return rows
+
+
 def _cmd_doctor(*, provider: str = "all") -> int:
     """Diagnose hook installation, paths, and dependencies. Returns 0 if all
     checks pass, 1 on warnings, 2 on hard failures."""
@@ -749,12 +956,13 @@ def _cmd_doctor(*, provider: str = "all") -> int:
     def fail(label: str, detail: str = "") -> None:
         checks.append(("fail", label, detail))
 
-    # 1. Required CLI tools.
-    for tool in ("bash", "jq", "flock"):
-        if shutil.which(tool):
-            ok(f"{tool} on PATH")
-        else:
-            fail(f"{tool} not on PATH", "hook handler will fail-open silently")
+    # 1. Required CLI tools — per platform (macOS has no flock or /proc).
+    from ephor import osproc
+
+    hook_path = _hook_handler_path_dirs(hook_handler_path())
+    checks.extend(
+        _doctor_tool_checks(macos=osproc.is_macos(), which=shutil.which, hook_path=hook_path)
+    )
 
     # 2. tmux (warn-only — tmux isn't strictly required, just for jump-to-pane).
     if shutil.which("tmux"):
@@ -894,6 +1102,15 @@ def _cmd_doctor(*, provider: str = "all") -> int:
             ok(f"board: {len(config.rules)} flow(s)", str(config.path))
         for warning in flows_cli.check_warnings(config):
             warn("board", warning)
+        for problem in flows_cli.mcp_config_problems(config):
+            warn("board", problem)
+
+    # Informational: where the review skills append their findings, so a
+    # writer pointed somewhere else is visible here rather than as an empty
+    # `ephor audit --weekly` section.
+    from ephor import review_findings
+
+    ok("review findings", review_findings.describe())
 
     # Render results.
     icons = {"ok": "[ ok ]", "warn": "[warn]", "fail": "[FAIL]"}
@@ -971,14 +1188,68 @@ def _cmd_start(
     window_name: str = "",
     launch_agent: bool = True,
     dry_run: bool,
+    mcp_config: str = "",
+    settings: list[str] | None = None,
+    sandbox: bool = False,
 ) -> int:
     """Create the worktree, open the window, launch the agent.
 
     The fields are printed one per line and machine-readably (``key: value``)
     because the callers that matter are scripts and skills, which need the
     window id to rename it and the worktree path to cd into.
+
+    ``--mcp-config`` must name a file that exists: an agent meant to run
+    with a narrow MCP profile must not quietly start with every server
+    instead. For a provider other than claude it is ignored, with a warning.
+    It must also be yours and writable by nobody else (see :mod:`ephor.profiles`).
+    ``--settings`` files (and ``--sandbox``'s profile) follow the same rules
+    and are merged into one ``--settings`` JSON value.
     """
-    from ephor import launcher
+    from ephor import launcher, profiles
+
+    if mcp_config and not launch_agent:
+        print(
+            "ephor: --mcp-config is an agent's MCP profile; --no-agent launches no agent",
+            file=sys.stderr,
+        )
+        return 2
+    if mcp_config:
+        if not launcher.supports_mcp_config(provider):
+            print(
+                f"ephor: warning: --mcp-config is ignored for provider {provider!r} "
+                "(only claude takes an MCP profile)",
+                file=sys.stderr,
+            )
+            mcp_config = ""
+        elif problem := profiles.file_problem(mcp_config):
+            print(f"ephor: --mcp-config {problem}", file=sys.stderr)
+            return 1
+        else:
+            mcp_config = str(Path(mcp_config).expanduser().resolve())
+    # The sandbox first, so a later --settings can refine it.
+    sandbox_profile = [profiles.SANDBOX_PROFILE] if sandbox else []
+    settings = list(dict.fromkeys([*sandbox_profile, *(settings or [])]))
+    if settings and not launch_agent:
+        print(
+            "ephor: --settings/--sandbox configure an agent; --no-agent launches no agent",
+            file=sys.stderr,
+        )
+        return 2
+    if settings and not launcher.supports_settings(provider):
+        print(
+            f"ephor: warning: --settings/--sandbox are ignored for provider {provider!r} "
+            "(only claude takes --settings)",
+            file=sys.stderr,
+        )
+        settings = []
+    if settings:
+        # Missing, foreign-owned, writable by others or not JSON: refuse,
+        # rather than launch without the profile that was asked for.
+        _, problem = profiles.settings_json(settings)
+        if problem:
+            print(f"ephor: {problem}", file=sys.stderr)
+            return 1
+        settings = [str(Path(p).expanduser().resolve()) for p in settings]
 
     result = launcher.start(
         ticket,
@@ -989,6 +1260,8 @@ def _cmd_start(
         window_name=window_name,
         launch_agent=launch_agent,
         dry_run=dry_run,
+        mcp_config=mcp_config,
+        settings=settings,
     )
     stream = sys.stdout if result.ok else sys.stderr
     print(f"ephor: {result.message}", file=stream)
@@ -1015,8 +1288,14 @@ def _resolve_sid(prefix: str) -> AgentState | None:
     return None
 
 
-def _cmd_resume(prefix: str) -> int:
-    """Reopen a session in a fresh tmux window."""
+def _cmd_resume(prefix: str, *, mcp_config: str = "", settings: list[str] | None = None) -> int:
+    """Reopen a session in a fresh tmux window.
+
+    ``mcp_config`` trusts one more MCP profile than board.toml names, for a
+    session launched with ``ephor start --mcp-config``: the profile recorded
+    in a state file is replayed only when it is one of those. ``settings``
+    does the same for ``ephor start --settings`` files.
+    """
     from ephor import jira, launcher
 
     agent = _resolve_sid(prefix)
@@ -1028,6 +1307,11 @@ def _cmd_resume(prefix: str) -> int:
         provider=agent.provider or "claude",
         cwd=agent.cwd,
         ticket=match.key if match else "",
+        mcp_config=agent.mcp_config,
+        run_id=agent.flow_run,
+        flow=agent.flow,
+        trusted_profiles=(*([mcp_config] if mcp_config else []), *(settings or [])),
+        settings=agent.settings_profiles,
     )
     print(f"ephor: {result.message}", file=sys.stdout if result.ok else sys.stderr)
     return 0 if result.ok else 1
@@ -1083,11 +1367,11 @@ def _cmd_log(*, ticket: str | None, session: str | None, since: str | None, limi
     table.add_column("detail", overflow="fold")
     for event in events:
         table.add_row(
-            event.at.replace("T", " ").removesuffix("+00:00"),
-            event.ticket or "—",
-            event.session_id[:8] if event.session_id else "—",
-            str(event.kind),
-            event.detail,
+            _inert(event.at.replace("T", " ").removesuffix("+00:00")),
+            _inert(event.ticket or "—"),
+            _inert(event.session_id[:8] if event.session_id else "—"),
+            _inert(event.kind),
+            _inert(event.detail),
         )
     console.print(table)
     return 0
@@ -1273,8 +1557,8 @@ def _print_session_table(
         elif a.judged_met is False:
             verdict = " ✗"
         table.add_row(
-            a.session_id[:8],
-            a.ticket or "—",
+            _inert(a.session_id[:8]),
+            _inert(a.ticket or "—"),
             f"[{style}]{a.outcome}[/{style}]{verdict}" if style else a.outcome + verdict,
             f"#{a.pr_number}" if a.pr_number else "—",
             f"${a.equiv_cost_usd:,.2f}",
@@ -1290,7 +1574,7 @@ def _print_session_table(
     if notes:
         console.print()
         for a in notes:
-            console.print(f"  [dim]{a.session_id[:8]}[/dim] {a.judged_note}")
+            console.print(f"  [dim]{_inert(a.session_id[:8])}[/dim] {_inert(a.judged_note)}")
     console.print()
 
 
@@ -1356,6 +1640,277 @@ def _print_audit_summary(
         )
 
 
+def _cmd_attention(*, as_json: bool) -> int:
+    """Everything waiting on you, ranked (:mod:`ephor.attention`). Reads local state only.
+
+    Run on a cadence — every half hour, say — it is a review window: one
+    batch of answers instead of a reaction to each interruption.
+    """
+    import json as _json
+
+    from ephor import attention, board, jira_api, work_items
+    from ephor.flows import runs
+    from ephor.flows import snapshot as board_snapshot
+
+    config = board.load()
+    settings = config.board if config is not None and config.lanes_ok else None
+    session_ticket = {
+        sid: key for key, item in work_items.load_all().items() for sid in item.session_ids
+    }
+    items = attention.collect(
+        sessions=StateManager().scan(),
+        all_runs=runs.list_runs(),
+        snapshot=board_snapshot.load(),
+        board=settings,
+        now=datetime.now(UTC),
+        session_ticket=session_ticket,
+        browse_url=jira_api.browse_url,
+    )
+    if as_json:
+        print(_json.dumps([item.to_dict() for item in items], indent=1))
+        return 0
+    if not items:
+        print("ephor: nothing is waiting on you")
+        return 0
+    from rich.console import Console
+    from rich.table import Table
+
+    console = Console(highlight=False)
+    table = Table(show_header=True, header_style="bold", box=None, pad_edge=False)
+    for column in ("#", "why", "ticket", "age"):
+        table.add_column(column, no_wrap=True)
+    table.add_column("what", overflow="fold")
+    table.add_column("go", overflow="fold")
+    for place, item in enumerate(items, 1):
+        age = _fmt_span(item.age_sec)
+        table.add_row(
+            str(place),
+            _inert(item.kind.lower().replace("_", " ")),
+            _inert(item.ticket or "—"),
+            age,
+            # The reason quotes session state: a project name is a directory
+            # name, which anyone who can make a directory chose.
+            _inert(item.reason),
+            _inert(item.jump) or "[dim]—[/dim]",
+        )
+    console.print(table)
+    return 0
+
+
+def _cmd_close_reason(ticket: str, reason: str, *, pr: int = 0) -> int:
+    """Record why a ticket's PR closed unmerged: one ``close_reason`` line in the event log.
+
+    The log rather than the work record, because the weekly report reads
+    months of history and work records are pruned after thirty days. The
+    latest line for a (ticket, PR) wins, so a wrong answer is corrected by
+    recording the right one.
+    """
+    from ephor import eventlog, launcher
+
+    key = launcher.normalize_ticket(ticket)
+    if key is None:
+        print(f"ephor: {ticket!r} is not a ticket key (expected e.g. DR-123)", file=sys.stderr)
+        return 2
+    if pr < 0:
+        print("ephor: --pr must be a PR number", file=sys.stderr)
+        return 2
+    target = f"PR #{pr}" if pr else "its PRs"
+    if not eventlog.append(
+        eventlog.EventKind.CLOSE_REASON,
+        ticket=key,
+        detail=f"{target} closed: {reason}",
+        reason=reason,
+        pr=pr,
+    ):
+        print(f"ephor: could not write {eventlog.log_path()}", file=sys.stderr)
+        return 1
+    print(f"ephor: recorded close reason for {key} {target}: {reason}")
+    return 0
+
+
+def _cmd_audit_weekly(*, weeks: int, as_json: bool, wait_cap: str = "8h") -> int:
+    """Factory metrics per ISO week, from the event log, the audit's cost and review findings."""
+    import json as _json
+    from collections import defaultdict
+
+    from ephor import audit as auditing
+    from ephor import board, eventlog, review_findings, weekly, work_items
+    from ephor.flows import snapshot as board_snapshot
+
+    if weeks < 1:
+        print("ephor: --weeks must be at least 1", file=sys.stderr)
+        return 2
+    cap: float | None = None
+    if wait_cap.strip().lower() not in ("off", "none", "0"):
+        cap = _parse_duration(wait_cap)
+        if cap is None or cap <= 0:
+            print(f"ephor: --wait-cap {wait_cap!r} is not a duration (e.g. 8h)", file=sys.stderr)
+            return 2
+    now = datetime.now(UTC)
+    config = board.load()
+    settings = config.board if config is not None and config.lanes_ok else None
+    work = {key: item.session_ids for key, item in work_items.load_all().items()}
+    # A ticket finished this week may have been started weeks before it:
+    # look back a month past the window for the sessions that did the work.
+    costs: dict[str, list[weekly.SessionCost]] = defaultdict(list)
+    unpriced: set[str] = set()
+    for item in auditing.collect(since_sec=(weeks * 7 + 30) * 86400.0):
+        if item.ticket:
+            began = weekly.parse_time(item.first_at)
+            costs[item.ticket.upper()].append((began, item.equiv_cost_usd))
+            unpriced.update(item.unpriced_models)
+    findings_log = review_findings.read()
+    snapshot = board_snapshot.load()
+    on_board = set(snapshot.tickets) if snapshot is not None else None
+    report = weekly.compute(
+        eventlog.read(),
+        now=now,
+        weeks=weeks,
+        board=settings,
+        work_sessions=work,
+        session_costs=dict(costs),
+        findings=findings_log.findings,
+        wait_cap_sec=cap,
+        unmatched=findings_log.unmatched,
+        on_board=on_board,
+    )
+    if unpriced:
+        report.notes.append(f"tokens counted but not priced for: {', '.join(sorted(unpriced))}")
+    if as_json:
+        print(_json.dumps(report.to_dict(), indent=1, sort_keys=True, default=str))
+        return 0
+    _print_weekly(report)
+    return 0
+
+
+def _fmt_span(seconds: float | None) -> str:
+    """Like :func:`_fmt_dur`, but in days once a span passes two of them."""
+    if seconds is not None and seconds >= 2 * 86400:
+        return f"{seconds / 86400:.1f}d"
+    return _fmt_dur(seconds)
+
+
+def _fmt_spread(values: list[float], fmt: Callable[[float | None], str]) -> str:
+    """``p50 / p85 (n=N)``, or ``— (n=0)``: the n goes with every figure."""
+    from ephor.weekly import percentile
+
+    if not values:
+        return "[dim]— (n=0)[/dim]"
+    return (
+        f"{fmt(percentile(values, 0.5))} / {fmt(percentile(values, 0.85))} "
+        f"[dim](n={len(values)})[/dim]"
+    )
+
+
+def _fmt_rate(rate: float | None, numerator: int, n: int) -> str:
+    if rate is None:
+        return "[dim]— (n=0)[/dim]"
+    return f"{rate * 100:.0f}% [dim]({numerator}/{n})[/dim]"
+
+
+def _fmt_findings(item: FindingStats) -> str:
+    if not item.findings:
+        return "[dim]—[/dim]"
+    fixed = f"{item.fixed_rate * 100:.0f}%" if item.fixed_rate is not None else "—"
+    wrong = f"{item.wrong_rate * 100:.0f}%" if item.wrong_rate is not None else "—"
+    return f"{item.findings} · fixed {fixed} · wrong {wrong} [dim](n={item.resolved})[/dim]"
+
+
+def _print_weekly(report: WeeklyReport) -> None:
+    from rich.console import Console
+    from rich.table import Table
+
+    console = Console(highlight=False)
+    table = Table(show_header=True, header_style="bold", box=None, pad_edge=False)
+    table.add_column("per ISO week", style="dim", no_wrap=True)
+    columns = [*report.weeks, report.total]
+    for week in columns:
+        title = _inert(week.label + ("*" if week.partial else ""))
+        # Folded, not ellipsized: four weeks and a total outgrow 80 columns,
+        # and a figure cut to "3.0d / 4…" is worse than one on two lines.
+        table.add_column(title, overflow="fold")
+
+    def money(value: float | None) -> str:
+        return "—" if value is None else f"${value:,.2f}"
+
+    rows: list[tuple[str, list[str]]] = [
+        ("Done tickets", [str(len(w.done)) for w in columns]),
+        ("lead time p50/p85", [_fmt_spread(w.lead_sec, _fmt_span) for w in columns]),
+        (
+            "human wait / Done",
+            [_fmt_spread([m * 60 for m in w.human_wait_min], _fmt_span) for w in columns],
+        ),
+        ("confirm latency", [_fmt_spread(w.confirm_sec, _fmt_span) for w in columns]),
+        (
+            "agent success",
+            [_fmt_rate(w.success_rate, w.merged, w.merged + w.closed) for w in columns],
+        ),
+        (
+            "  vs agent-output",
+            [_fmt_rate(w.agent_success_rate, w.merged, w.merged + w.closed_agent) for w in columns],
+        ),
+        (
+            "rework",
+            [
+                f"{w.backward_moves} back · {w.done_with_rework}/{len(w.done)} Done"
+                if w.backward_moves or w.done
+                else "[dim]—[/dim]"
+                for w in columns
+            ],
+        ),
+        ("equiv $ / Done (its cycle)", [_fmt_spread(w.cost_per_done, money) for w in columns]),
+        ("review findings", [_fmt_findings(w.findings) for w in columns]),
+    ]
+    for label, cells in rows:
+        table.add_row(label, *cells)
+    console.print("[bold]factory[/bold] [dim](* = week in progress)[/dim]")
+    console.print(table)
+
+    if report.lanes:
+        console.print()
+        console.print(
+            "[bold]cycle time by lane[/bold] [dim]p50 / p85, visits that left a lane[/dim]"
+        )
+        for lane, values in report.lanes.items():
+            console.print(f"  {_inert(lane, 16)} {_fmt_spread(values, _fmt_span)}")
+    if report.close_reasons:
+        console.print()
+        console.print("[bold]closed without merging[/bold] [dim]`ephor work close-reason`[/dim]")
+        for reason, count in report.close_reasons.items():
+            console.print(f"  {_inert(reason, 16)} {count}")
+    for title, groups in (("by reviewer", report.reviewers), ("by label", report.labels)):
+        if not groups:
+            continue
+        console.print()
+        console.print(f"[bold]review findings {title}[/bold]")
+        grid = Table(show_header=True, header_style="bold", box=None, pad_edge=False)
+        headers = ("", "findings", "fixed", "dismissed", "wrong (precision)", "submitted as-is")
+        for header in headers:
+            grid.add_column(header, no_wrap=True)
+        for name, item in groups.items():
+            grid.add_row(
+                f"  {_inert(name)}",
+                f"{item.findings} [dim]({item.blocking} blocking)[/dim]",
+                _fmt_rate(item.fixed_rate, item.fixed, item.resolved),
+                _fmt_rate(item.dismissed_rate, item.dismissed, item.resolved),
+                _fmt_rate(item.wrong_rate, item.wrong, item.resolved),
+                _fmt_rate(item.submitted_unchanged_rate, item.submitted, item.gated),
+            )
+        console.print(grid)
+    if report.unmatched:
+        console.print()
+        console.print(
+            "[bold]unmatched review dispositions[/bold] [dim]no finding line to join "
+            "(human / bot comments)[/dim]"
+        )
+        for name, count in report.unmatched.items():
+            console.print(f"  {_inert(name, 32)} {count}")
+    console.print()
+    console.print("[dim]$ is equivalent API cost at list price — not a bill.[/dim]")
+    for note in report.notes:
+        console.print(f"[yellow]note[/yellow] {_inert(note)}")
+
+
 def _cmd_work(*, prune: bool) -> int:
     """List work items — the ticket-shaped view of what the fleet is doing."""
     from rich.console import Console
@@ -1386,10 +1941,10 @@ def _cmd_work(*, prune: bool) -> int:
         active = sum(1 for sid in item.session_ids if sid in live)
         pr = f"#{item.pr_number} {item.pr_state.lower()}" if item.pr_number else "—"
         table.add_row(
-            item.key,
-            item.branch or "—",
+            _inert(item.key),
+            _inert(item.branch or "—"),
             pr,
-            item.jira_status or "—",
+            _inert(item.jira_status or "—"),
             f"{active} live / {len(item.session_ids)}",
             item.last_seen.replace("T", " ").removesuffix("+00:00"),
         )

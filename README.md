@@ -1,13 +1,14 @@
-# ephor — coding-agent session orchestrator for Linux
+# ephor — coding-agent session orchestrator for Linux and macOS
 
 [![CI](https://github.com/BradBissell/ephor/actions/workflows/ci.yml/badge.svg)](https://github.com/BradBissell/ephor/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 
-A Linux-native TUI that watches every terminal coding-agent session you
-have running — **Claude Code, Gemini CLI, Antigravity CLI, Codex CLI, Grok
-CLI, and OpenCode** — and tells you, at a glance, which ones need your
-attention, which are still working, and which went idle.
+A tmux-native TUI for Linux and macOS that watches every terminal
+coding-agent session you have running — **Claude Code, Gemini CLI,
+Antigravity CLI, Codex CLI, Grok CLI, and OpenCode** — and tells you, at a
+glance, which ones need your attention, which are still working, and which
+went idle.
 
 > `ephor` (Greek *ἔφορος*, "overseer") began as `cco`, a Claude-Code-only
 > dashboard. It now speaks the hook protocol of five coding agents that
@@ -325,7 +326,10 @@ policy is deliberately narrow:
   minutes whatever the reason, re-nudged after 30 minutes if it is still
   stuck.
 - **A busy board is one message.** Three or more sessions coming due
-  together collapse into a single "4 sessions need you" digest.
+  together collapse into a single "4 sessions need you" digest, listed
+  most important first — the same order `ephor attention` uses. With
+  `EPHOR_NOTIFY_TOP_ONLY=1`, anything more than one item is a single push
+  for the top one plus "+N more waiting".
 - **Quiet hours.** `EPHOR_NOTIFY_QUIET=22:00-07:00` holds everything but a
   live permission prompt until morning — held, not dropped.
 
@@ -342,9 +346,40 @@ policy is deliberately narrow:
 | `EPHOR_NOTIFY_BATCH_THRESHOLD` | `3` | Sessions due at once before digesting. |
 | `EPHOR_NOTIFY_QUIET` | *(unset)* | `HH:MM-HH:MM`, wraps past midnight. |
 | `EPHOR_NOTIFY_QUIET_STRICT` | `0` | `1` silences permission prompts too. |
+| `EPHOR_NOTIFY_TOP_ONLY` | `0` | `1` pushes only the most important item, with a "+N more" count for the rest. |
 
 `ephor doctor` prints the policy in force, which is usually the answer when
 notifications seem too loud or too quiet.
+
+#### Everything waiting on you, ranked
+
+`ephor attention` (`--json` for scripts) lists every thing that is waiting
+on *you* — not on an agent — best first, each with its ticket, why, how
+long, and where to go: a tmux target, a PR URL, or the `ephor flows
+approve <run>` to type.
+
+| Rank | What |
+|---|---|
+| 1 | an open PR with red CI whose ticket sits in a review lane (a lane or status named *review* or *QA*) — reviewing it is wasted until it is green |
+| 2 | a session waiting on an answer (`WAITING_ANSWER`) |
+| 3 | a flow run awaiting your confirmation |
+| 4 | a session at a permission prompt (`WAITING_PERMISSION`), then an errored one |
+| 5 | a ticket past its lane's `alert_after`, then past `warn_after` (only when nothing above already names it) |
+
+Within a rank the older item goes first — a ticket's age measured against
+its own lane's `warn_after`, a waiting session or run on one common clock —
+and then the higher Jira priority. It reads local state only (session
+files, run files, the flows snapshot), so red CI is known for tickets an
+`on_pr` flow looks up. The notifier orders its digests with the same
+function.
+
+**A review window** is just this, on a cadence: answer everything in one
+sitting every half hour instead of reacting to each interruption, and let
+`[flows] max_awaiting_human` hold new agent work while the list is long.
+
+```sh
+tmux new-window -d -n attention 'watch -c -n 1800 ephor attention'
+```
 
 3. **`ephor start DR-8222 --title "add retry"`** — the other direction:
    ephor fetches the base ref, creates the worktree off it (verifying it
@@ -359,6 +394,27 @@ notifications seem too loud or too quiet.
    pushed. `EPHOR_ENV_LINKS=applications/api/.env,applications/ui/.env`
    covers a monorepo that keeps its env files next to the apps that read
    them. `ephor resume <sid>` reopens a finished session in place.
+   `--mcp-config ~/.claude/mcp-profiles/autonomous.json` (claude only)
+   starts the agent with that MCP profile and nothing else
+   (`--strict-mcp-config`, and `ENABLE_CLAUDEAI_MCP_SERVERS=false` to keep
+   the claude.ai connectors out); a path that does not exist is refused
+   rather than quietly widened back to every server.
+   `--settings PATH` (repeatable, claude only) merges Claude Code settings
+   files — objects deep-merged, lists concatenated, later scalars win — and
+   launches with the result as one `--settings '<json>'`; `--sandbox` puts
+   `~/.claude/settings-profiles/sandbox.json` (your sandbox profile, e.g.
+   `{"sandbox": {"enabled": true, "failIfUnavailable": true}}`) first.
+   Flows get the same through `[flows] settings` / `sandbox = true` (off by
+   default) or a flow's own `settings` — see [flows.md](docs/flows.md#flows).
+   Every profile must be yours and not group/world-writable, and a missing
+   one is refused, never dropped. On Ubuntu, Claude Code's sandbox can fail
+   when nested inside another user namespace (a container, a Snap/Flatpak
+   terminal, another sandboxed agent). `ephor resume` replays a session's
+   MCP and settings profiles only when `board.toml` names them (the sandbox
+   profile is always trusted) or you pass them again with
+   `--mcp-config` / `--settings`. See
+   [Cost by ticket](#cost-by-ticket-opentelemetry) for the attribution every
+   launch carries.
 4. **`ephor work`** — the ticket-shaped view: one row per piece of work,
    with its branch, its PR, its Jira status and how many of its sessions
    are still alive. Survives every one of those sessions dying.
@@ -371,6 +427,47 @@ notifications seem too loud or too quiet.
    not cost per session. `--sessions` for per-session detail, `--csv` to
    export, `--save` to snapshot so the numbers outlive the transcripts.
    Reads local disk only; `--judge` is opt-in and does make a model call.
+
+   **`ephor audit --weekly [--weeks N] [--json]`** is the factory view: one
+   column per ISO week (the current one starred), every figure a median and
+   p85 with its `n` beside it — small samples are the normal case, and a
+   mean would let one stuck ticket move the week by days:
+
+   | Row | From |
+   |---|---|
+   | Done tickets | moves into a done-category status the flows tick logged (tickets, not PRs) |
+   | lead time | first move into an in-progress status → Done, per Done ticket. A ticket that came onto the board already in progress (a board of *your* tickets usually first sees one as it is assigned and started) starts at Jira's status-category change date instead, and the notes say how many did; one with no known start is left out, never counted as zero |
+   | human wait / Done | minutes the ticket's sessions sat in `WAITING_PERMISSION` / `WAITING_ANSWER`, plus the confirm latency of its flow runs. One wait counts at most `--wait-cap` (default 8h; `off` to disable) and the notes say how many were capped; a wait that ended with its session killed, closed or DEAD was never answered and is not counted |
+   | confirm latency | flow run created awaiting confirmation → approved or denied (an expiry is not an answer) |
+   | agent success | merged ÷ (merged + closed-unmerged) PRs, deduped across the dashboard's and the tick's lines; below it, merged ÷ (merged + closed for `agent-output` or with no reason recorded), which leaves out PRs closed for spec and WIP reasons. Only PRs the tick looks up (`on_pr` rules) or the dashboard saw while running are counted |
+   | rework | backward lane moves (Review → In Progress, Done reopened), and how many Done tickets had one |
+   | equiv $ / Done (its cycle) | the audit's equivalent cost of the sessions that started in that Done's cycle (after the ticket's previous Done, up to this one) — a reopened ticket is not charged twice, and work in flight now is in no Done yet. Still not a bill |
+   | review findings | see below |
+
+   Below the table: cycle time per lane, closed PRs by reason, and review
+   findings per reviewer·model and per label. Record why a PR closed
+   unmerged with **`ephor work close-reason DR-123
+   wrong-approach|superseded|abandoned|design-rejected|exploration|agent-output
+   [--pr N]`**; anything not recorded counts as `unrecorded`. Waits are only
+   seen while the dashboard runs (it writes the session status lines), and
+   throughput and lead time need the flows tick — the report's notes say
+   when either is missing, when tickets left the board before Done, and
+   when the event log starts after the window does (rotation).
+
+   **Review findings.** The review skills append one JSON line per finding
+   (and per disposition: `fixed`, `dismissed`, `wrong`, `submitted`,
+   `edited`, `discarded`) to `$XDG_STATE_HOME/ephor/review-findings.ndjson`
+   (`EPHOR_REVIEW_FINDINGS` overrides the path; `ephor doctor` prints it).
+   ephor only reads it, skipping lines it cannot parse. Fixed, dismissed
+   and wrong are shares of the findings that were resolved. **wrong ÷
+   resolved is the precision proxy** (the finding was incorrect); dismissed
+   means *valid but not acted on* (out of scope, deferred, declined), so it
+   is shown beside it and never counted against the reviewer. "Submitted
+   as-is" is a share of those that reached your pending review — but
+   nothing writes `submitted` / `edited` yet, so it stays empty until
+   something does. Dispositions the address-comments skills log for human
+   or bot comments have no `finding` line to join; they are listed as
+   **unmatched** per reviewer, not dropped.
 7. **`ephor list`** — script-friendly one-line-per-session status, for
    tmux status-right widgets or shell scripts.
 8. **`ephor doctor`** — checks dependencies and, per agent, whether its
@@ -383,6 +480,50 @@ notifications seem too loud or too quiet.
 
 See [`docs/getting-started.md`](docs/getting-started.md) for a longer
 walkthrough.
+
+### Cost by ticket (OpenTelemetry)
+
+Every agent ephor launches — `ephor start`, `N` on a ticket row, a flow's
+`start =` — gets three OpenTelemetry resource attributes in its
+environment, **appended** to whatever `OTEL_RESOURCE_ATTRIBUTES` ephor's
+own environment already holds (any `ephor.*` keys inherited from a parent
+launch are replaced, not duplicated; values are percent-encoded as the OTel
+spec asks):
+
+| Attribute | Value |
+|---|---|
+| `ephor.ticket` | the ticket key, e.g. `DR-8222` |
+| `ephor.run_id` | the flow run, e.g. `DR-8222.review.10-3` (flow launches only) |
+| `ephor.flow` | the flow's name, e.g. `review` (flow launches only) |
+
+`ephor resume` (and `R` in the dashboard) reopens a session with the tags —
+and the MCP profile — it was launched with: the hook keeps them in the
+session's state file.
+
+**Claude Code's `settings.json` wins.** An `OTEL_RESOURCE_ATTRIBUTES` set in
+the `env` block of `~/.claude/settings.json` (or a project's) is applied by
+Claude Code over the process environment, so it *replaces* ephor's tags
+rather than adding to them. Set your own attributes in the shell or tmux
+environment instead, where ephor appends to them.
+
+ephor does **not** turn telemetry on. Claude Code only exports when you ask
+it to; to get cost and token metrics broken down by ticket, enable it in
+the environment the agents start from (your shell profile, or tmux's
+global environment) and point it at a collector:
+
+```sh
+export CLAUDE_CODE_ENABLE_TELEMETRY=1
+export OTEL_METRICS_EXPORTER=otlp            # and/or OTEL_LOGS_EXPORTER=otlp
+export OTEL_EXPORTER_OTLP_PROTOCOL=grpc      # or http/protobuf
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
+```
+
+Claude Code's `claude_code.cost.usage` and `claude_code.token.usage`
+metrics then carry `ephor.ticket` (and, for flows, `ephor.run_id` /
+`ephor.flow`), so "what did DR-8222 cost" is a group-by in whatever backend
+the collector feeds. This is real usage from the agent itself;
+`ephor audit`'s equivalent-cost figure is a local estimate from the
+transcripts and needs none of this.
 
 ### Letting the agent name its own row
 
@@ -571,11 +712,24 @@ prompts, replies or transcript content — and the Jira client refuses to send
 credentials over plain `http://`. Full surface area in
 [`SECURITY.md`](SECURITY.md).
 
+Agents ephor launches do not inherit its tokens: every agent command runs
+under `env -u` for `EPHOR_JIRA_TOKEN`, `JIRA_API_TOKEN`,
+`ATLASSIAN_API_TOKEN`, `CONFLUENCE_API_TOKEN`, `EPHOR_NOTIFY_TOKEN` and
+`EPHOR_NOTIFY_URL`, plus anything `board.toml`'s `[flows] env_drop` adds
+(see [flows.md](docs/flows.md#flows)).
+
 ## Requirements
 
-- Linux (any modern distro; tested on Ubuntu 24.04)
+- Linux (any modern distro; tested on Ubuntu 24.04) or macOS
 - Python 3.11+
-- `jq` and `flock` on PATH (used by the shell hook handler)
+- `bash` and `jq` (used by the shell hook handler). The handler locks with
+  `flock` from util-linux on Linux; macOS has none, so there it uses `perl`,
+  which macOS ships. Install `jq` with Homebrew (`brew install jq`) or
+  MacPorts; the handler looks in `/opt/homebrew/bin` and `/opt/local/bin`
+  as well as the system directories. `ephor doctor` checks all of this.
+- On macOS, process lookups use the base-system `ps` and `lsof` (there is
+  no `/proc`), and desktop notifications use `osascript` (or
+  `terminal-notifier` if installed) instead of `notify-send`
 - tmux 3.2+ (for jump-to-pane navigation)
 - At least one supported coding agent installed (Claude Code, Gemini CLI,
   Antigravity CLI, Codex CLI, Grok CLI, or OpenCode) with a session run

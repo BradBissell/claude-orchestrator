@@ -8,6 +8,7 @@ by sending too much.
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 import pytest
 
@@ -398,3 +399,128 @@ def test_a_corrupt_ledger_is_survivable(
     path.write_text("{not json")
     _eager(persist=True).tick([_item()])
     assert len(posts) == 1
+
+
+# --- ranking: most important first ------------------------------------------
+
+
+def test_a_digest_lists_the_most_important_first(
+    monkeypatch: pytest.MonkeyPatch, posts: list[tuple[str, str, str]]
+) -> None:
+    monkeypatch.setenv("EPHOR_NOTIFY_LEVEL", "all")
+    notifier = Notifier(dwell_sec=0.0, cooldown_sec=0.0, batch_threshold=2)
+    notifier.tick(
+        [
+            Attention(session_id="s1", reason="REVIEW_REQUESTED", label="DR-1", detail="d"),
+            Attention(session_id="s2", reason="WAITING_PERMISSION", label="DR-2", detail="d"),
+            Attention(session_id="s3", reason="CI_FAILED", label="DR-3", detail="d"),
+            Attention(session_id="s4", reason="WAITING_ANSWER", label="DR-4", detail="d"),
+            Attention(
+                session_id="s5",
+                reason="CI_FAILED",
+                label="DR-5",
+                detail="d",
+                rank_kind="CI_RED_REVIEW",
+            ),
+        ]
+    )
+    (post,) = posts
+    order = [line.split(" — ")[0].removeprefix("• ") for line in post[1].splitlines()]
+    assert order == ["DR-5", "DR-4", "DR-2", "DR-3", "DR-1"]
+
+
+def test_individual_pushes_go_out_in_rank_order(posts: list[tuple[str, str, str]]) -> None:
+    notifier = _eager()
+    notifier.tick(
+        [
+            Attention(session_id="s1", reason="WAITING_PERMISSION", label="perm", detail="d"),
+            Attention(session_id="s2", reason="WAITING_ANSWER", label="answer", detail="d"),
+        ]
+    )
+    assert [title for title, _, _ in posts] == ["ephor: answer", "ephor: perm"]
+
+
+def test_top_only_pushes_the_top_item_and_counts_the_rest(
+    monkeypatch: pytest.MonkeyPatch, posts: list[tuple[str, str, str]]
+) -> None:
+    monkeypatch.setenv("EPHOR_NOTIFY_TOP_ONLY", "1")
+    notifier = _eager()
+    notifier.tick(
+        [
+            Attention(session_id="s1", reason="WAITING_PERMISSION", label="perm", detail="p"),
+            Attention(session_id="s2", reason="WAITING_ANSWER", label="answer", detail="a"),
+            Attention(session_id="s3", reason="ERROR", label="err", detail="e"),
+        ]
+    )
+    (post,) = posts
+    title, body, priority = post
+    assert title == "ephor: answer"
+    assert body == "a\n+2 more waiting — `ephor attention`"
+    # As loud as the loudest thing it stands for (permission and error are high).
+    assert priority == "high"
+    # The rest were announced by the count: nothing more on the next tick.
+    notifier.tick(
+        [
+            Attention(session_id="s1", reason="WAITING_PERMISSION", label="perm", detail="p"),
+            Attention(session_id="s2", reason="WAITING_ANSWER", label="answer", detail="a"),
+            Attention(session_id="s3", reason="ERROR", label="err", detail="e"),
+        ]
+    )
+    assert len(posts) == 1
+
+
+def test_top_only_with_one_item_is_a_normal_push(
+    monkeypatch: pytest.MonkeyPatch, posts: list[tuple[str, str, str]]
+) -> None:
+    monkeypatch.setenv("EPHOR_NOTIFY_TOP_ONLY", "1")
+    _eager().tick([_item()])
+    assert posts == [("ephor: s1", "d", "high")]
+    assert ("top only", "on") in notify.describe_config()
+
+
+# --- header safety (titles with emoji, control characters) --------------------
+
+
+def _capture_server() -> tuple[Any, list[dict[str, str]]]:
+    import http.server
+    import threading
+
+    seen: list[dict[str, str]] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            seen.append({k: v for k, v in self.headers.items()})
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, seen
+
+
+def test_a_non_latin1_title_is_sent_rfc2047_encoded_not_dropped() -> None:
+    import base64
+
+    server, seen = _capture_server()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/topic"
+        title = "✅ DR-1 ready — 李\r\nX-Injected: 1\x1b]0;x\x07"
+        assert notify._post(url, title, "body", "default", "robot") is True
+    finally:
+        server.shutdown()
+    (headers,) = seen
+    assert "X-Injected" not in headers
+    encoded = headers["Title"]
+    assert encoded.startswith("=?UTF-8?B?") and encoded.endswith("?=")
+    decoded = base64.b64decode(encoded[len("=?UTF-8?B?") : -2]).decode()
+    assert decoded == "✅ DR-1 ready — 李 X-Injected: 1 ]0;x"
+
+
+def test_header_value_leaves_plain_ascii_alone_and_strips_controls() -> None:
+    assert notify.header_value("DR-1 waiting") == "DR-1 waiting"
+    assert notify.header_value("a\r\nb\tc") == "a b c"

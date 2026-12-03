@@ -88,8 +88,8 @@ UI_LOCK_TIMEOUT_SEC = 0.2
 # and exit file. Their story stays in the event log.
 PRUNE_AFTER_DAYS = 30.0
 
-_RUN_ID_RE = re.compile(r"^[A-Z][A-Z0-9]*-\d+\.[a-z0-9][a-z0-9-]*\.[A-Za-z0-9_-]+$")
-_TOKEN_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_RUN_ID_RE = re.compile(r"^[A-Z][A-Z0-9]*-\d+\.[a-z0-9][a-z0-9-]*\.[A-Za-z0-9_-]+\Z")
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_]+\Z")
 
 
 class RunState(StrEnum):
@@ -231,7 +231,8 @@ def make_run_id(ticket: str, flow: str, generation: str) -> str:
 
 
 def valid_run_id(run_id: str) -> bool:
-    return bool(_RUN_ID_RE.match(run_id or ""))
+    # fullmatch: with match(), "$" also matches before a trailing newline.
+    return bool(_RUN_ID_RE.fullmatch(run_id or ""))
 
 
 # --- the record ------------------------------------------------------------------
@@ -707,7 +708,13 @@ def _refusal(run_id: str, verb: str) -> str:
 
 
 def log_event(kind: eventlog.EventKind, run: Run, reason: str = "") -> None:
-    """One FLOW_* event for ``run`` (extra: run_id, flow, generation, reason)."""
+    """One FLOW_* event for ``run`` (extra: run_id, flow, generation, reason, state, run_kind, attempt).
+
+    ``run_id`` is the idempotency key the run file already is: a reader
+    folding the tape back into runs keys on it, and on ``attempt`` for the
+    launch records, so a line written twice (a tick retried after a crash)
+    is one fact, not two.
+    """
     eventlog.append(
         kind,
         ticket=run.ticket,
@@ -717,6 +724,8 @@ def log_event(kind: eventlog.EventKind, run: Run, reason: str = "") -> None:
         generation=run.generation,
         reason=reason or run.reason,
         state=str(run.state),
+        run_kind=run.kind,
+        attempt=run.attempts,
     )
 
 

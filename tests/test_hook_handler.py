@@ -1,7 +1,8 @@
 """End-to-end tests for the hook handler shell script.
 
 These tests exercise the actual event_handler.sh by piping JSON to it and
-inspecting the resulting state file. They require `bash` and `jq` on PATH.
+inspecting the resulting state file. They require `bash` and `jq` on PATH,
+and `flock` or `perl` for the per-session lock.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from ephor.config import hook_handler_path
+from ephor.state.models import AgentState
 
 HANDLER = hook_handler_path()
 # Stated independently of ephor.config on purpose: the shell handler carries
@@ -63,13 +65,16 @@ def _read_state(env: dict[str, str], sid: str) -> dict[str, object]:
 
 
 def _required_tools_present() -> bool:
-    return all(shutil.which(t) for t in ("bash", "jq", "flock"))
+    # flock(1) or perl: macOS has no flock and the handler locks through perl.
+    return all(shutil.which(t) for t in ("bash", "jq")) and bool(
+        shutil.which("flock") or shutil.which("perl")
+    )
 
 
 @pytest.fixture(autouse=True)
 def _skip_if_tools_missing() -> None:
     if not _required_tools_present():
-        pytest.skip("requires bash + jq + flock on PATH")
+        pytest.skip("requires bash + jq + (flock or perl) on PATH")
 
 
 def test_session_start_writes_idle_state(state_env: dict[str, str]) -> None:
@@ -237,6 +242,16 @@ def test_handler_fails_open_on_invalid_session_id(state_env: dict[str, str]) -> 
     # No file should be created with a path-traversal session_id.
     sessions = list(Path(state_env["EPHOR_STATE_DIR"]).rglob("*.json"))
     assert sessions == []
+
+
+def test_handler_refuses_a_session_id_that_reads_as_an_option(state_env: dict[str, str]) -> None:
+    """``ephor resume`` passes the id to the agent CLI, where ``-…`` is a flag."""
+    result = _fire_hook(
+        {"session_id": "--dangerously-skip-permissions", "hook_event_name": "SessionStart"},
+        state_env,
+    )
+    assert result.returncode == 0
+    assert list(Path(state_env["EPHOR_STATE_DIR"]).rglob("*.json")) == []
 
 
 def test_handler_fails_open_on_garbage_input(state_env: dict[str, str]) -> None:
@@ -1193,3 +1208,87 @@ def test_the_state_file_is_written_before_the_wait_begins(state_env: dict[str, s
     finally:
         watcher.join()
     assert seen == [True]
+
+
+def test_the_launch_record_is_kept_for_resume(state_env: dict[str, str]) -> None:
+    sid = "launched-1"
+    launch = {
+        **state_env,
+        "EPHOR_FLOW_RUN": "DR-1.review.10-1",
+        "EPHOR_FLOW": "review",
+        "EPHOR_MCP_CONFIG": "/p/auto.json",
+    }
+    start = {"session_id": sid, "hook_event_name": "SessionStart", "cwd": "/tmp/p"}
+    assert _fire_hook(start, launch).returncode == 0
+    # A later event from a process without the variables keeps them.
+    stop = {"session_id": sid, "hook_event_name": "Stop", "cwd": "/tmp/p"}
+    assert _fire_hook(stop, state_env).returncode == 0
+    state = _read_state(state_env, sid)
+    assert (state["flow_run"], state["flow"], state["mcp_config"]) == (
+        "DR-1.review.10-1",
+        "review",
+        "/p/auto.json",
+    )
+    parsed = AgentState.from_dict(state)
+    assert (parsed.flow_run, parsed.flow, parsed.mcp_config) == (
+        "DR-1.review.10-1",
+        "review",
+        "/p/auto.json",
+    )
+
+
+def test_the_hook_keeps_the_settings_profiles_a_launch_declared(state_env: dict[str, str]) -> None:
+    sid = "sess-settings"
+    launch = {**state_env, "EPHOR_SETTINGS_PROFILES": '["/p/sandbox.json","/p/x.json"]'}
+    start = {"session_id": sid, "hook_event_name": "SessionStart", "cwd": "/tmp/p"}
+    assert _fire_hook(start, launch).returncode == 0
+    stop = {"session_id": sid, "hook_event_name": "Stop", "cwd": "/tmp/p"}
+    assert _fire_hook(stop, state_env).returncode == 0
+    parsed = AgentState.from_dict(_read_state(state_env, sid))
+    assert parsed.settings_profiles == ("/p/sandbox.json", "/p/x.json")
+
+
+def test_lock_dir_never_falls_back_to_tmp(state_env: dict[str, str], tmp_path: Path) -> None:
+    """With no EPHOR_LOCK_DIR or XDG_RUNTIME_DIR, locks go beside the state, not /tmp."""
+    env = {k: v for k, v in state_env.items() if k != "EPHOR_LOCK_DIR"}
+    env["XDG_STATE_HOME"] = str(tmp_path / "xdg-state")
+    sid = "sess-lockdir"
+    start = {"session_id": sid, "hook_event_name": "SessionStart", "cwd": "/tmp/p"}
+    assert _fire_hook(start, env).returncode == 0
+    assert _state_file(state_env, sid).exists()
+    assert (tmp_path / "xdg-state" / "ephor" / "locks" / f"{sid}.lock").exists()
+
+
+def test_a_lock_dir_that_is_a_symlink_is_refused(state_env: dict[str, str], tmp_path: Path) -> None:
+    """Someone else's directory (here: one reached through a symlink) is not ours to lock in."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    link = tmp_path / "locklink"
+    link.symlink_to(elsewhere)
+    env = {**state_env, "EPHOR_LOCK_DIR": str(link)}
+    start = {"session_id": "sess-symlink", "hook_event_name": "SessionStart", "cwd": "/tmp/p"}
+    assert _fire_hook(start, env).returncode == 0
+    assert not _state_file(state_env, "sess-symlink").exists()
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_empty_state_file_is_treated_as_a_new_session(state_env: dict[str, str]) -> None:
+    # A full disk once left a 0-byte state file; every later event merged into
+    # jq's empty output and kept it empty forever.
+    sid = "test-session-empty"
+    sf = _state_file(state_env, sid)
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    sf.write_text("")
+    result = _fire_hook(
+        {
+            "session_id": sid,
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": "/tmp/myproject",
+            "prompt": "hi",
+        },
+        state_env,
+    )
+    assert result.returncode == 0, result.stderr
+    state = _read_state(state_env, sid)
+    assert state["session_id"] == sid
+    assert state["project_name"] == "myproject"

@@ -43,7 +43,7 @@ from ephor.config import pending_dir
 
 # Session ids reach here from state files the hook wrote, which already
 # anchored them — but this builds a path, so it re-checks rather than trusts.
-_SAFE_SID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_SAFE_SID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
 
 
 class Decision(StrEnum):

@@ -1,7 +1,7 @@
 # Getting started with `ephor`
 
 A 5-minute walkthrough from zero → live dashboard. Targets Ubuntu 22.04+
-with bash, jq, tmux, and Python 3.11+.
+or macOS, with bash, jq, tmux, and Python 3.11+.
 
 ## 1. Prerequisites
 
@@ -12,6 +12,16 @@ command -v tmux  >/dev/null && echo "✓ tmux"  || echo "  apt install tmux"
 command -v flock >/dev/null && echo "✓ flock" || echo "  (part of util-linux; should already be present)"
 python3 -c 'import sys; assert sys.version_info >= (3,11)' && echo "✓ python ≥ 3.11"
 ```
+
+On macOS, install the two that don't ship with the system — `flock` isn't
+needed there (the hook handler locks through the system `perl`):
+
+```bash
+brew install jq tmux
+python3 -c 'import sys; assert sys.version_info >= (3,11)' && echo "✓ python ≥ 3.11"   # else: brew install python
+```
+
+`ephor doctor` checks the platform's requirements either way.
 
 ## 2. Install
 

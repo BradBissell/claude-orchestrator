@@ -62,7 +62,7 @@ WORK_SCHEMA_VERSION = 1
 
 # A Jira key is already filesystem-safe, but this store accepts whatever the
 # harvester produced and a path is not the place to find out it was wrong.
-_SAFE_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9]{0,9}-\d{1,7}$")
+_SAFE_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9]{0,9}-\d{1,7}\Z")
 
 # Keep the session list bounded. A long-lived ticket can accumulate dozens of
 # resumes; the newest few are the ones anybody looks at, and the full history

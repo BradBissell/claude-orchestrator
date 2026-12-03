@@ -99,7 +99,7 @@ from pathlib import Path
 from typing import Any
 
 from ephor import eventlog, github, jira_api, work_items
-from ephor.board import Assignee, BoardConfig, FlowRule, Mode, Trigger
+from ephor.board import Assignee, BoardConfig, FlowRule, FlowSettings, Mode, Trigger
 from ephor.constants import AgentStatus
 from ephor.filelock import locked
 from ephor.flows import flows_dir, printable, runners, runs, triggers
@@ -599,9 +599,9 @@ def _tick_locked(
                 moves = [m for m in moves if m.key in passing]
                 fired = [e for e in fired if e.key in passing]
             for move in moves:
-                _create_run(ledger, rule, move, snap.tickets[move.key], stale=stale)
+                _create_run(ledger, config, rule, move, snap.tickets[move.key], stale=stale)
             for event in fired:
-                _create_event_run(ledger, rule, event, snap.tickets[event.key], stale=stale)
+                _create_event_run(ledger, config, rule, event, snap.tickets[event.key], stale=stale)
         snap = replace(snap, rules_seen=tuple(sorted({r.fingerprint for r in rules})))
 
     # A session observation that is not running (no on_session rule in
@@ -629,7 +629,13 @@ def _tick_locked(
             dry_run=dry_run,
         )
     if not dry_run:
-        board_snapshot.log_transitions(transitions)
+        board_snapshot.log_transitions(
+            transitions,
+            board=config.board,
+            previous_at=previous.taken_at if previous is not None else "",
+        )
+        if previous is not None:
+            triggers.log_pr_outcomes(previous.prs, previous.pr_repos, snap.prs, snap.pr_repos)
         runs.prune(now)
         # Written last: everything above is safe to repeat if this tick dies.
         if not board_snapshot.save(snap):
@@ -847,7 +853,13 @@ def _generation(rule: FlowRule, move: Transition) -> str:
 
 
 def _create_run(
-    ledger: _Ledger, rule: FlowRule, move: Transition, record: TicketState, *, stale: bool
+    ledger: _Ledger,
+    config: BoardConfig,
+    rule: FlowRule,
+    move: Transition,
+    record: TicketState,
+    *,
+    stale: bool,
 ) -> None:
     generation = _generation(rule, move)
     run_id = runs.make_run_id(move.key, rule.name, generation)
@@ -869,7 +881,7 @@ def _create_run(
         stale=stale,
         reason="stale: created after a gap in ticks" if stale else "",
         kind="start" if rule.launches_agent else "command",
-        action=rule.action_fingerprint,
+        action=rule.action_fingerprint(config.flows),
         title=record.title,
         from_status=move.from_status,
         to_status=move.to_status,
@@ -883,7 +895,13 @@ def _create_run(
 
 
 def _create_event_run(
-    ledger: _Ledger, rule: FlowRule, event: TriggerEvent, record: TicketState, *, stale: bool
+    ledger: _Ledger,
+    config: BoardConfig,
+    rule: FlowRule,
+    event: TriggerEvent,
+    record: TicketState,
+    *,
+    stale: bool,
 ) -> None:
     run_id = runs.make_run_id(event.key, rule.name, event.generation)
     if not runs.valid_run_id(run_id):
@@ -904,7 +922,7 @@ def _create_event_run(
         stale=stale,
         reason="stale: created after a gap in ticks" if stale else "",
         kind="start" if rule.launches_agent else "command",
-        action=rule.action_fingerprint,
+        action=rule.action_fingerprint(config.flows),
         title=record.title,
         # The ticket's status when the event fired: what {status} renders as.
         to_status=record.status,
@@ -1018,7 +1036,7 @@ def _held_too_long(run: Run, config: BoardConfig, now: datetime) -> bool:
 FLOW_CHANGED = "flow changed since this run was created"
 
 
-def _rule_changed(run: Run, rule: FlowRule, *, approved_needed: bool) -> str:
+def _rule_changed(run: Run, rule: FlowRule, flows: FlowSettings, *, approved_needed: bool) -> str:
     """Why ``rule`` is no longer the flow that created ``run``, or "".
 
     A run launches what its rule says *now*, so a run made by one rule must
@@ -1031,7 +1049,7 @@ def _rule_changed(run: Run, rule: FlowRule, *, approved_needed: bool) -> str:
     kind = "start" if rule.launches_agent else "command"
     if run.kind and run.kind != kind:
         return FLOW_CHANGED
-    if run.action and run.action != rule.action_fingerprint:
+    if run.action and run.action != rule.action_fingerprint(flows):
         return FLOW_CHANGED
     needs_yes = rule.launches_agent or rule.mode is Mode.CONFIRM
     if approved_needed and needs_yes and not run.approved_at:
@@ -1062,7 +1080,7 @@ def _tend_awaiting(
         rule = config.rule(run.flow)
         if rule is None:
             _cancel(ledger, run, RunState.EXPIRED, "flow no longer in board.toml")
-        elif changed := _rule_changed(run, rule, approved_needed=False):
+        elif changed := _rule_changed(run, rule, config.flows, approved_needed=False):
             # Approving it now would approve something nobody was shown.
             _cancel(ledger, run, RunState.EXPIRED, changed)
 
@@ -1252,7 +1270,7 @@ def _dispatch_one(
     if rule is None:
         _cancel(ledger, run, RunState.EXPIRED, "flow no longer in board.toml")
         return
-    changed = _rule_changed(run, rule, approved_needed=True)
+    changed = _rule_changed(run, rule, config.flows, approved_needed=True)
     if changed:
         _cancel(ledger, run, RunState.EXPIRED, changed)
         return
@@ -1445,8 +1463,27 @@ def _guard(
             f"ticket_breaker: {per_ticket} agent launches for {run.ticket} in the last hour",
         )
     if context.all_sessions() is None:
-        # Unknown never means unmet: a scan that failed is not zero agents.
+        # Unknown never means unmet: a scan that failed is not zero agents
+        # — and not zero sessions waiting on you either, so this also stands
+        # in for max_awaiting_human when the scan cannot be read.
         return "scan_failed", "session scan failed — cannot count live agents"
+    limit = settings.max_awaiting_human
+    if limit > 0:
+        # Before the queue: a run held here is not waiting its turn for a
+        # slot, it is waiting for you to clear your own queue, so it is
+        # blocked (confirm_ttl) rather than queued (queue_ttl).
+        # Runs that were already awaiting confirmation when you approved
+        # this one do not hold it: you approved it with that queue in front
+        # of you, and counting it would make a yes inert whenever enough
+        # runs await one. Runs that arrived since, and sessions waiting on
+        # you, still do.
+        waiting = awaiting_human(
+            context.all_sessions() or [],
+            [r for r in ledger.runs.values() if _asked_since(r, run.approved_at)],
+            exclude=run.run_id,
+        )
+        if waiting >= limit:
+            return "max_awaiting_human", f"human queue full ({waiting}/{limit})"
     # The agent queue. A slot is a session still at work: one idle past
     # ``settle`` has finished (opened its PR, answered, gone quiet) and frees
     # its slot without anybody closing its window. The scan is from before
@@ -1460,6 +1497,38 @@ def _guard(
             f"queued: {active}/{settings.max_active_agents} agent slots busy",
         )
     return _launch_guard(ledger, context, run.ticket)
+
+
+def _asked_since(run: Run, approved_at: str) -> bool:
+    """True unless ``run`` was (re)armed for confirmation before ``approved_at``.
+
+    Unknown stays counted: an unreadable stamp on either side is not proof
+    the run was already in front of you.
+    """
+    approved = runs.parse_iso(approved_at) if approved_at else None
+    asked = runs.parse_iso(run.rearmed_at or run.created_at)
+    return approved is None or asked is None or asked > approved
+
+
+AWAITING_HUMAN_STATUSES = frozenset({AgentStatus.WAITING_PERMISSION, AgentStatus.WAITING_ANSWER})
+
+
+def awaiting_human(
+    sessions: Iterable[AgentState], all_runs: Iterable[Run], *, exclude: str = ""
+) -> int:
+    """How many things are blocked on the human right now (``max_awaiting_human``).
+
+    A session at a permission prompt or a question, and a flow run awaiting
+    confirmation (``exclude``, the run being judged, is not waiting on
+    anybody: it is the thing that wants to launch). ``ERROR`` is left out:
+    an errored agent has stopped, but nothing it does next waits on an
+    answer from you, and counting it would let one crash hold every flow.
+    """
+    waiting = sum(1 for a in sessions if a.status in AWAITING_HUMAN_STATUSES)
+    waiting += sum(
+        1 for r in all_runs if r.state is RunState.AWAITING_CONFIRM and r.run_id != exclude
+    )
+    return waiting
 
 
 def _ago(raw: str, now: datetime) -> str:
@@ -1643,6 +1712,12 @@ def _launch(
     if payload is None:
         _block(ledger, claimed, "could not write the payload file")
         return
+    # The intent record: on the tape before the window exists, so a tick that
+    # dies between here and the outcome line below leaves both halves of the
+    # story — the attempt (run file) and that it was begun (event log).
+    ledger.event(
+        eventlog.EventKind.FLOW_LAUNCHING, claimed, f"launching attempt {claimed.attempts}"
+    )
     outcome = runners.launch(
         claimed,
         rule,
@@ -1828,6 +1903,8 @@ def _explain_rule(
         gate = (
             "paused"
             if guard_key == "paused"
+            else "human queue"
+            if guard_key == "max_awaiting_human"
             else "caps"
             if "launch_guard" not in guard_key
             else "launch guard"

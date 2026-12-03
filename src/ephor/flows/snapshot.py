@@ -100,7 +100,14 @@ TOMBSTONE_KEEP_DAYS = runs.PRUNE_AFTER_DAYS + 7.0
 # reads, and nothing else — an issue document is otherwise tens of kilobytes.
 # The site's "Flagged" custom field is appended when its id is known (see
 # :func:`search_fields`); its id differs from one Jira site to the next.
-SEARCH_FIELDS: tuple[str, ...] = ("summary", "status", "assignee", "statuscategorychangedate")
+SEARCH_FIELDS: tuple[str, ...] = (
+    "summary",
+    "status",
+    "assignee",
+    "statuscategorychangedate",
+    # Only the ranked attention list reads it, as a tie-break.
+    "priority",
+)
 
 
 def search_fields(flagged_field: str = "") -> tuple[str, ...]:
@@ -147,6 +154,8 @@ class TicketState:
     # and what ``ephor flows explain`` names for an on_exit rule.
     from_status: str = ""
     from_status_id: str = ""
+    # Jira's priority name ("High", "Medium", ...), "" when the site has none.
+    priority: str = ""
 
     @property
     def status_identity(self) -> str:
@@ -182,6 +191,7 @@ class TicketState:
             "flagged": self.flagged,
             "from_status": self.from_status,
             "from_status_id": self.from_status_id,
+            "priority": self.priority,
         }
 
     @classmethod
@@ -201,6 +211,7 @@ class TicketState:
             flagged=data.get("flagged") is True,
             from_status=as_str(data.get("from_status")),
             from_status_id=as_str(data.get("from_status_id")),
+            priority=as_str(data.get("priority")),
         )
 
     @classmethod
@@ -215,6 +226,7 @@ class TicketState:
             seq=seq,
             unseen_ticks=0,
             flagged=issue.flagged,
+            priority=issue.priority,
         )
 
 
@@ -376,6 +388,17 @@ class Transition:
     # board rather than moved on it. Structural, not inferred from an empty
     # from_status — a status Jira once returned blank must not read as "new".
     appeared: bool = False
+    # Jira's status *category* keys (new / indeterminate / done) on either
+    # side, "" when the search did not return one. Logged with the move so
+    # flow metrics (lead time, throughput) can tell "started" and "finished"
+    # apart without re-reading a board.toml that may have changed since.
+    from_category: str = ""
+    to_category: str = ""
+    # For a ticket new to the board: Jira's statuscategorychangedate, the
+    # earliest its current status *category* can have begun (for a ticket
+    # that appears already in progress, an estimate of when work started).
+    # "" for a move, whose time is the tick that saw it.
+    entered_at: str = ""
 
     @property
     def detail(self) -> str:
@@ -641,6 +664,8 @@ def advance(
                         to_status_id=fresh.status_id,
                         seq=seq,
                         appeared=True,
+                        to_category=fresh.status_category,
+                        entered_at=issue.status_changed_at,
                     )
                 )
             continue
@@ -662,6 +687,8 @@ def advance(
                     from_status_id=old.status_id,
                     to_status_id=fresh.status_id,
                     seq=seq,
+                    from_category=old.status_category,
+                    to_category=fresh.status_category,
                 )
             )
         else:
@@ -704,9 +731,36 @@ def advance(
     return snapshot, transitions
 
 
-def log_transitions(transitions: Iterable[Transition]) -> None:
-    """One ``TICKET_TRANSITIONED`` event per move, for ``ephor log <KEY>``."""
+def log_transitions(
+    transitions: Iterable[Transition],
+    *,
+    board: BoardSettings | None = None,
+    previous_at: str = "",
+) -> None:
+    """One ``TICKET_TRANSITIONED`` event per move, for ``ephor log <KEY>`` and the metrics.
+
+    The event's own ``at`` is when this tick saw the move; ``previous_at`` (the
+    previous snapshot's ``taken_at``) is the earliest it can have happened, so
+    a reader can bound the error a long gap between ticks puts on a cycle
+    time. The lanes are the ones ``board`` drew the two statuses in *at the
+    time*: a later edit to board.toml must not rewrite last month's lane
+    history, so they are written down rather than recomputed by the reader.
+    """
     for move in transitions:
+        lanes: dict[str, Any] = {}
+        if board is not None:
+            lanes = {
+                "from_lane": board.column_for(move.from_status, move.from_category)
+                if not move.appeared
+                else "",
+                "to_lane": board.column_for(move.to_status, move.to_category),
+                # Lane order, so "backward" (rework) is answerable from the log
+                # alone; -1 for Other, which has no place in the order.
+                "from_lane_index": _lane_index(board, move.from_status, move.from_category)
+                if not move.appeared
+                else -1,
+                "to_lane_index": _lane_index(board, move.to_status, move.to_category),
+            }
         eventlog.append(
             eventlog.EventKind.TICKET_TRANSITIONED,
             ticket=move.key,
@@ -715,7 +769,19 @@ def log_transitions(transitions: Iterable[Transition]) -> None:
             to_status=move.to_status,
             status_id=move.to_status_id,
             seq=move.seq,
+            appeared=move.appeared,
+            from_category=move.from_category,
+            to_category=move.to_category,
+            previous_at=previous_at,
+            **({"entered_at": move.entered_at} if move.entered_at else {}),
+            **lanes,
         )
+
+
+def _lane_index(board: BoardSettings, status: str, category: str) -> int:
+    lane = board.column_for(status, category)
+    names = [c.name for c in board.columns]
+    return names.index(lane) if lane in names else -1
 
 
 # --- the outcome of a tick, as the status lanes read it -----------------------

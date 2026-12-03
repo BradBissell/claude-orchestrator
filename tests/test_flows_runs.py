@@ -149,6 +149,8 @@ def test_deny_logs_a_cancellation() -> None:
         "generation": "10-1",
         "reason": "denied",
         "state": "denied",
+        "run_kind": "",
+        "attempt": 0,
     }
 
 
@@ -374,3 +376,8 @@ def test_the_output_log_tail_and_its_pruning() -> None:
     assert runs.create(_run(state=RunState.DONE))
     runs.prune(T0 + timedelta(days=runs.PRUNE_AFTER_DAYS + 1))
     assert not runs.log_path("DR-1.review.10-1").exists()
+
+
+def test_valid_run_id_refuses_a_trailing_newline() -> None:
+    assert runs.valid_run_id("DR-1.review.10-1")
+    assert not runs.valid_run_id("DR-1.review.10-1\n")

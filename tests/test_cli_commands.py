@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -175,3 +176,71 @@ def test_doctor_runs_without_crashing(state_dir: Path, capsys: pytest.CaptureFix
     assert "summary:" in out
     # Every check rendered with one of the three icons.
     assert any(tag in out for tag in ("[ ok ]", "[warn]", "[FAIL]"))
+
+
+def _which_from(present: set[str], hook_only_missing: tuple[str, ...] = ()) -> Any:
+    def which(tool: str, path: str | None = None) -> str | None:
+        if tool not in present:
+            return None
+        if path is not None and tool in hook_only_missing:
+            return None
+        return f"/usr/bin/{tool}"
+
+    return which
+
+
+def _levels(rows: list[tuple[str, str, str]]) -> dict[str, str]:
+    return {label: level for level, label, _ in rows}
+
+
+def test_doctor_tools_macos_does_not_require_flock() -> None:
+    from ephor.cli import _doctor_tool_checks
+
+    rows = _doctor_tool_checks(
+        macos=True,
+        which=_which_from({"bash", "jq", "perl", "ps", "lsof", "osascript"}),
+        hook_path=["/usr/bin", "/opt/homebrew/bin"],
+    )
+    levels = _levels(rows)
+    assert "fail" not in levels.values() and "warn" not in levels.values(), rows
+    assert levels["session lock: perl flock(2)"] == "ok"
+    assert not any("flock not" in label for label in levels)
+
+
+def test_doctor_tools_linux_flock_still_checked() -> None:
+    from ephor.cli import _doctor_tool_checks
+
+    rows = _doctor_tool_checks(
+        macos=False, which=_which_from({"bash", "jq", "flock"}), hook_path=["/usr/bin"]
+    )
+    assert _levels(rows)["flock on PATH"] == "ok"
+    rows = _doctor_tool_checks(
+        macos=False, which=_which_from({"bash", "jq", "perl"}), hook_path=["/usr/bin"]
+    )
+    assert _levels(rows)["flock not on PATH"] == "warn"
+
+
+def test_doctor_tools_flags_jq_the_hook_cannot_see() -> None:
+    from ephor.cli import _doctor_tool_checks
+
+    rows = _doctor_tool_checks(
+        macos=True,
+        which=_which_from({"bash", "jq", "perl", "ps", "lsof", "osascript"}, ("jq",)),
+        hook_path=["/usr/bin"],
+    )
+    assert _levels(rows)["jq not on the hook handler's PATH"] == "fail"
+
+
+def test_doctor_tools_missing_jq_fails() -> None:
+    from ephor.cli import _doctor_tool_checks
+
+    rows = _doctor_tool_checks(macos=False, which=_which_from({"bash", "flock"}), hook_path=[])
+    assert _levels(rows)["jq not on PATH"] == "fail"
+
+
+def test_hook_handler_path_dirs_reads_the_script() -> None:
+    from ephor.cli import _hook_handler_path_dirs
+    from ephor.config import hook_handler_path
+
+    dirs = _hook_handler_path_dirs(hook_handler_path())
+    assert "/usr/bin" in dirs and "/opt/homebrew/bin" in dirs

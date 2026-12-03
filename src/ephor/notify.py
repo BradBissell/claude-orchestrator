@@ -42,17 +42,25 @@ collapse into a single digest. Ten blocked sessions is one notification.
 permission prompt until morning — held, not dropped: an unresolved condition
 pushes on the first tick after the window ends.
 
+*Most important first.* Whatever comes due in one tick is ordered by
+:func:`ephor.attention.rank_key` — the same ranking ``ephor attention``
+prints — so a digest leads with what matters and separate pushes arrive in
+that order. ``EPHOR_NOTIFY_TOP_ONLY=1`` goes further: one push for the top
+item, with a "+N more" count standing in for the rest.
+
 State is persisted next to the session files, so restarting the dashboard
 does not re-announce a board you have already seen.
 """
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import logging
 import os
 import queue
+import re
 import threading
 import time
 import urllib.error
@@ -236,6 +244,11 @@ def in_quiet_hours(when: datetime | None = None) -> bool:
     return current >= start or current < end
 
 
+def top_only() -> bool:
+    """``EPHOR_NOTIFY_TOP_ONLY``: push only the most important item, plus a "+N more" count."""
+    return (os.environ.get("EPHOR_NOTIFY_TOP_ONLY") or "").strip().lower() in {"1", "true", "yes"}
+
+
 def _quiet_strict() -> bool:
     return (os.environ.get("EPHOR_NOTIFY_QUIET_STRICT") or "").strip().lower() in {
         "1",
@@ -254,17 +267,35 @@ def state_path() -> Path:
 # --- transport -----------------------------------------------------------
 
 
+_HEADER_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+
+
+def header_value(value: str) -> str:
+    """``value`` made safe to send as an HTTP header.
+
+    Control characters go (a CR/LF would be refused by http.client — the
+    push silently lost — or split the header). Anything outside ASCII is
+    sent RFC 2047-encoded (``=?UTF-8?B?…?=``), which ntfy decodes: Python
+    can only send Latin-1 in a header and raised on anything else, which
+    dropped every push whose title held an emoji or a non-Latin name.
+    """
+    text = " ".join(_HEADER_UNSAFE.sub(" ", value or "").split())
+    if text.isascii():
+        return text
+    return "=?UTF-8?B?" + base64.b64encode(text.encode("utf-8")).decode("ascii") + "?="
+
+
 def _post(url: str, title: str, body: str, priority: str, tag: str, click: str = "") -> bool:
     """One POST. False on any failure — a missed push never raises."""
     headers = {
         # ntfy reads these; a generic webhook ignores them and reads the body.
-        "Title": title,
-        "Priority": priority,
-        "Tags": tag,
+        "Title": header_value(title),
+        "Priority": header_value(priority),
+        "Tags": header_value(tag),
         "Content-Type": "text/plain; charset=utf-8",
     }
     if click:
-        headers["Click"] = click
+        headers["Click"] = header_value(click)
     token = notify_token()
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -279,19 +310,11 @@ def _post(url: str, title: str, body: str, priority: str, tag: str, click: str =
 
 
 def _notify_send(title: str, body: str) -> bool:
-    """Local desktop fallback via libnotify. Best-effort, never raises."""
-    import subprocess
+    """Local desktop fallback: notify-send on Linux, osascript on macOS.
+    Best-effort, never raises."""
+    from ephor import osproc
 
-    try:
-        subprocess.run(  # noqa: S603 - fixed argv, no shell
-            ["/usr/bin/env", "notify-send", "-a", "ephor", title, body],
-            capture_output=True,
-            timeout=_TIMEOUT_SEC,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return True
+    return osproc.notify(title, body)
 
 
 # --- model ---------------------------------------------------------------
@@ -306,6 +329,11 @@ class Attention:
     label: str  # ticket key, or project name, or short session id
     detail: str  # one line: what is wanted and where
     url: str = ""  # click-through, when the reason came from a pull request
+    # What it ranks as, when that is more specific than its reason: red CI
+    # on a PR whose ticket sits in a review lane is CI_RED_REVIEW, the top of
+    # the order, while its reason (what the level and reason filters see)
+    # stays CI_FAILED. "" ranks it by its reason.
+    rank_kind: str = ""
 
     @property
     def priority(self) -> str:
@@ -594,12 +622,52 @@ class Notifier:
             self._dispatch(message)
         return len(messages)
 
+    def _ranked(
+        self, due: list[tuple[Attention, _Record]], now: float
+    ) -> list[tuple[Attention, _Record]]:
+        """``due``, most important first, by the one ranking ``ephor attention`` uses.
+
+        Age is how long the notifier has seen the condition, in hours: the
+        notifier has no lanes to measure it against, so within a kind the
+        one that has waited longest simply goes first.
+        """
+        from ephor.attention import rank_key
+
+        return sorted(
+            due,
+            key=lambda pair: rank_key(
+                pair[0].rank_kind or pair[0].reason,
+                age_ratio=max(0.0, now - pair[1].first_seen) / 3600.0,
+            ),
+        )
+
     def _compose(self, due: list[tuple[Attention, _Record]], now: float) -> list[_Outbound]:
-        """One message per item, or a single digest once there are enough."""
-        del now
+        """One message per item, or a single digest once there are enough — best first.
+
+        With ``EPHOR_NOTIFY_TOP_ONLY`` set, more than one item due is a single
+        push for the top one and a count of the rest. Every item it stands
+        for is marked sent, exactly as a digest marks its lines: the count
+        *is* their announcement, and leaving them due would push them one by
+        one on the next ticks — the noise the setting exists to stop.
+        """
+        ordered = self._ranked(due, now)
+        items = [item for item, _ in ordered]
+        keys = tuple(self._key(i.session_id, i.reason) for i in items)
+        loudest = max(items, key=lambda i: _PRIORITY_RANK.get(i.priority, 2))
+        if top_only() and len(items) > 1:
+            top = items[0]
+            return [
+                _Outbound(
+                    title=f"ephor: {top.label}",
+                    body=f"{top.detail}\n+{len(items) - 1} more waiting — `ephor attention`",
+                    # As loud as the most urgent thing it stands for.
+                    priority=loudest.priority,
+                    tag=top.tag,
+                    click=top.url,
+                    keys=keys,
+                )
+            ]
         if len(due) >= self._batch_threshold:
-            items = [item for item, _ in due]
-            top = max(items, key=lambda i: _PRIORITY_RANK.get(i.priority, 2))
             lines = "\n".join(
                 f"• {item.label} — {item.reason.replace('_', ' ').lower()}" for item in items
             )
@@ -607,9 +675,9 @@ class Notifier:
                 _Outbound(
                     title=f"ephor: {len(items)} sessions need you",
                     body=lines,
-                    priority=top.priority,
+                    priority=loudest.priority,
                     tag="bell",
-                    keys=tuple(self._key(i.session_id, i.reason) for i in items),
+                    keys=keys,
                 )
             ]
         return [
@@ -621,7 +689,7 @@ class Notifier:
                 click=item.url,
                 keys=(self._key(item.session_id, item.reason),),
             )
-            for item, _ in due
+            for item in items
         ]
 
     # -- delivery ---------------------------------------------------------
@@ -705,4 +773,5 @@ def describe_config() -> list[tuple[str, str]]:
         ("re-arm", f"{_env_float('EPHOR_NOTIFY_REARM_SEC', REARM_SEC):.0f}s"),
         ("batch at", str(_env_int("EPHOR_NOTIFY_BATCH_THRESHOLD", BATCH_THRESHOLD))),
         ("quiet hours", quiet + (" (strict)" if quiet != "off" and _quiet_strict() else "")),
+        ("top only", "on" if top_only() else "off"),
     ]

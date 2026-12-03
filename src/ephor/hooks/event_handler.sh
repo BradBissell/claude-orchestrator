@@ -38,6 +38,12 @@ set -u
 
 ephor_exit_open() {
   # Fail OPEN: regardless of internal failures, never block claude.
+  # Drop the pid-file session lock if this shell took one (the fd locks go
+  # away by themselves when fd 9 closes).
+  if [ -n "${EPHOR_EXCL_LOCK:-}" ]; then
+    rm -f "$EPHOR_EXCL_LOCK" 2>/dev/null
+    EPHOR_EXCL_LOCK=""
+  fi
   exit 0
 }
 trap ephor_exit_open ERR EXIT
@@ -49,13 +55,23 @@ trap ephor_exit_open ERR EXIT
 
 # Defeat hook-environment hijack vectors.
 unset BASH_ENV ENV PROMPT_COMMAND
-PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Homebrew on Apple Silicon (/opt/homebrew) and MacPorts (/opt/local) go
+# last, so the system's own tools win and jq installed there is still found.
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/homebrew/bin:/opt/local/bin"
 export PATH
 
 # --- paths ----------------------------------------------------------------
 STATE_DIR="${EPHOR_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ephor/sessions}"
 PENDING_DIR="${EPHOR_PENDING_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ephor/pending}"
-LOCK_DIR="${EPHOR_LOCK_DIR:-${XDG_RUNTIME_DIR:-/tmp}/ephor/locks}"
+# Locks live in the per-user runtime dir, else beside the state files --
+# never a shared /tmp path another user could create first (and own).
+if [ -n "${EPHOR_LOCK_DIR:-}" ]; then
+  LOCK_DIR="$EPHOR_LOCK_DIR"
+elif [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+  LOCK_DIR="$XDG_RUNTIME_DIR/ephor/locks"
+else
+  LOCK_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/ephor/locks"
+fi
 SCHEMA_VERSION=4
 
 # Which coding-agent CLI fired this hook. Most agents set it via a shell
@@ -78,6 +94,13 @@ if [ -n "${GROK_HOOK_EVENT:-}${GROK_SESSION_ID:-}" ]; then
 fi
 
 mkdir -p "$STATE_DIR" "$PENDING_DIR" "$LOCK_DIR" 2>/dev/null || ephor_exit_open
+# Each must be a real directory we own: one somebody else created (or a
+# symlink to theirs) would let them hold our locks or read our state.
+for _d in "$STATE_DIR" "$PENDING_DIR" "$LOCK_DIR"; do
+  if [ -L "$_d" ] || [ ! -d "$_d" ] || [ ! -O "$_d" ]; then
+    ephor_exit_open
+  fi
+done
 chmod 0700 "$STATE_DIR" "$PENDING_DIR" "$LOCK_DIR" 2>/dev/null || true
 
 # --- read input -----------------------------------------------------------
@@ -92,9 +115,11 @@ command -v jq >/dev/null 2>&1 || ephor_exit_open
 SESSION_ID="$(printf '%s' "$INPUT_JSON" | jq -r '.session_id // .sessionId // .conversationId // empty')"
 [ -z "$SESSION_ID" ] && ephor_exit_open
 
-# Defensive: anchor session_id to safe characters before path use.
+# Defensive: anchor session_id to safe characters before path use. A leading
+# "-" is refused too: `ephor resume` hands the id to the agent CLI, which would
+# read it as an option.
 case "$SESSION_ID" in
-  *[!a-zA-Z0-9_-]*) ephor_exit_open ;;
+  -*|*[!a-zA-Z0-9_-]*) ephor_exit_open ;;
 esac
 
 # event name: `.hook_event_name` or grok build / cursor `.hookEventName`. Grok
@@ -125,9 +150,85 @@ NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 STATE_FILE="$STATE_DIR/$SESSION_ID.json"
 LOCK_FILE="$LOCK_DIR/$SESSION_ID.lock"
 
+# --- portable locking -----------------------------------------------------
+# flock(1) is util-linux; macOS has none. Without it, take the very same
+# flock(2) lock through perl, which macOS ships: perl locks the open file
+# description behind our fd 9 and exits, and since a flock belongs to the
+# description rather than the process, it stays held for as long as fd 9 is
+# open here or in a child we fork -- what `flock 9` gives. Only when neither
+# exists do we fall back to an O_EXCL pid file (see excl_lock).
+
+# lock_fd9 SECONDS: exclusive lock on fd 9, waiting at most SECONDS (-1 =
+# forever). 0 = locked, 1 = timed out, 2 = no fd-locking tool available.
+lock_fd9() {
+  if command -v flock >/dev/null 2>&1; then
+    if [ "$1" -lt 0 ]; then flock -x 9; else flock -w "$1" 9; fi
+    return
+  fi
+  command -v perl >/dev/null 2>&1 || return 2
+  perl -MFcntl=:flock -MTime::HiRes=time,sleep -e '
+    open(my $fh, ">&=", 9) or exit 2;
+    my $wait = $ARGV[0];
+    if ($wait < 0) { flock($fh, LOCK_EX) or exit 1; exit 0 }
+    my $end = time + $wait;
+    until (flock($fh, LOCK_EX | LOCK_NB)) { exit 1 if time >= $end; sleep 0.01 }
+    exit 0' "$1"
+}
+
+# excl_lock PATH SECONDS HOLDER_PID: last-resort lock. bash's own noclobber
+# redirection creates PATH with O_EXCL, which is atomic without trusting any
+# external tool (mkdir(1) is not: uutils' reports success to racing callers).
+# The holder's pid is the content, so a lock whose holder died without
+# releasing it (SIGKILL) is taken over rather than wedging the session.
+# Best-effort by nature; flock and perl are the real locks.
+excl_lock() {
+  local f="$1" ticks=$(( $2 * 10 ))
+  until ( set -C; printf '%s' "$3" >"$f" ) 2>/dev/null; do
+    if excl_lock_dead "$f"; then
+      # Rename before removing: of two waiters taking over the same dead
+      # lock, only one rename succeeds.
+      mv -f "$f" "$f.dead.$$" 2>/dev/null && rm -f "$f.dead.$$" 2>/dev/null
+      continue
+    fi
+    [ "$ticks" -le 0 ] && return 1
+    sleep 0.1
+    ticks=$((ticks - 1))
+  done
+}
+
+# excl_lock_dead PATH: true when the lock's holder is gone.
+excl_lock_dead() {
+  local holder again
+  holder="$(cat "$1" 2>/dev/null)" || holder=""
+  if [ -z "$holder" ]; then
+    # No pid yet: a holder between its create and its write -- or one killed
+    # right there, which only age can tell.
+    [ -n "$(find "$1" -prune -mmin +1 2>/dev/null)" ]
+    return
+  fi
+  kill -0 "$holder" 2>/dev/null && return 1
+  # Gone -- but it may have released normally, and someone else locked,
+  # since we read the pid. Only the same pid still there is a dead lock.
+  again="$(cat "$1" 2>/dev/null)" || again=""
+  [ "$again" = "$holder" ]
+}
+
 # --- per-session lock -----------------------------------------------------
+# LOCK_KIND says which mechanism holds it: "fd" (flock or perl, via fd 9) or
+# "excl" (the pid file in EPHOR_EXCL_LOCK, released by ephor_exit_open).
 exec 9>"$LOCK_FILE" || ephor_exit_open
-flock -w 2 9 || ephor_exit_open
+LOCK_KIND="fd"
+LOCK_RC=0
+lock_fd9 2 || LOCK_RC=$?
+case "$LOCK_RC" in
+  0) ;;
+  2)
+    LOCK_KIND="excl"
+    excl_lock "$LOCK_FILE.pid" 2 "$$" || ephor_exit_open
+    EPHOR_EXCL_LOCK="$LOCK_FILE.pid"
+    ;;
+  *) ephor_exit_open ;;
+esac
 
 # --- grok subagent suppression --------------------------------------------
 # Grok spawns subagents as FIRST-CLASS sessions: each gets its own UUID, its
@@ -162,6 +263,7 @@ fi
 # process that fired this hook. Recording its PID lets the dashboard match
 # state files to running claudes unambiguously, even when several share a cwd.
 find_claude_pid() {
+  [ -r "/proc/$$/status" ] || { find_claude_pid_ps; return 0; }
   local pid="$$"
   local depth=0
   while [ "$depth" -lt 8 ]; do
@@ -178,12 +280,37 @@ find_claude_pid() {
   done
 }
 
+# The same walk without /proc (macOS): one `ps` per hop returns an ancestor's
+# name and its own parent, which is the next hop. BSD ps prints comm as a
+# path, and a login shell's as "-zsh", so both are trimmed before matching.
+find_claude_pid_ps() {
+  local pid="$PPID"
+  local depth=0
+  local next comm
+  while [ "$depth" -lt 8 ]; do
+    [ -z "$pid" ] && return 0
+    case "$pid" in *[!0-9]*) return 0 ;; esac
+    [ "$pid" -le 1 ] && return 0
+    next="" comm=""
+    read -r next comm <<<"$(ps -o ppid= -o comm= -p "$pid" 2>/dev/null)"
+    [ -z "$next" ] && return 0
+    comm="${comm##*/}"
+    comm="${comm#-}"
+    case "$comm" in
+      sh|bash|dash|zsh|fish|ksh|"") ;;        # keep walking past shells
+      *) printf '%s' "$pid"; return 0 ;;       # first non-shell ancestor
+    esac
+    pid="$next"
+    depth=$((depth + 1))
+  done
+}
+
 CLAUDE_PID="$(find_claude_pid)"
 
 # --- helpers --------------------------------------------------------------
 read_field() {
   # $1 = field name, $2 = default. Reads from current state file.
-  if [ -f "$STATE_FILE" ]; then
+  if [ -s "$STATE_FILE" ]; then
     jq -r --arg f "$1" --arg d "$2" '.[$f] // $d' "$STATE_FILE" 2>/dev/null || printf '%s' "$2"
   else
     printf '%s' "$2"
@@ -201,6 +328,9 @@ write_state() {
   tmp="$(mktemp "$STATE_DIR/.tmp.XXXXXX")" || return
   trap 'rm -f "$tmp"' RETURN
   populate_tmux_mapping >"$tmp" || return
+  # Never replace state with an empty document (disk full, jq failure):
+  # an empty state file would poison every later merge.
+  [ -s "$tmp" ] || return
   # fsync the temp file's contents before rename — survives crashes.
   if command -v sync >/dev/null 2>&1; then
     sync -f "$tmp" 2>/dev/null || sync "$tmp" 2>/dev/null || true
@@ -212,7 +342,8 @@ write_state() {
 base_state() {
   # Emit the always-present base fields. Status + event-specific fields are
   # added by the event branch via jq merge.
-  if [ -f "$STATE_FILE" ]; then
+  # -s, not -f: an empty file (left by a full disk) is treated as a new session.
+  if [ -s "$STATE_FILE" ]; then
     jq -c \
       --arg ev "$EVENT_NAME" \
       --arg ts "$NOW" \
@@ -222,6 +353,10 @@ base_state() {
       --arg cpid "${CLAUDE_PID:-}" \
       --arg prov "$PROVIDER" \
       --arg ticket "${EPHOR_TICKET:-}" \
+      --arg frun "${EPHOR_FLOW_RUN:-}" \
+      --arg flow "${EPHOR_FLOW:-}" \
+      --arg mcp "${EPHOR_MCP_CONFIG:-}" \
+      --arg sprof "${EPHOR_SETTINGS_PROFILES:-}" \
       '. + {
          schema_version: $sv,
          cwd: $cwd,
@@ -231,7 +366,11 @@ base_state() {
          last_event_seq: ((.last_event_seq // 0) + 1),
          agent_pid: (if $cpid == "" then .agent_pid else ($cpid | tonumber) end),
          provider: (if $prov == "" then (.provider // "") else $prov end),
-         ticket: (if $ticket == "" then (.ticket // "") else $ticket end)
+         ticket: (if $ticket == "" then (.ticket // "") else $ticket end),
+         flow_run: (if $frun == "" then (.flow_run // "") else $frun end),
+         flow: (if $flow == "" then (.flow // "") else $flow end),
+         mcp_config: (if $mcp == "" then (.mcp_config // "") else $mcp end),
+         settings_profiles: (if $sprof == "" then (.settings_profiles // "") else $sprof end)
        }' "$STATE_FILE"
   else
     jq -nc \
@@ -245,6 +384,10 @@ base_state() {
       --arg cpid "${CLAUDE_PID:-}" \
       --arg prov "$PROVIDER" \
       --arg ticket "${EPHOR_TICKET:-}" \
+      --arg frun "${EPHOR_FLOW_RUN:-}" \
+      --arg flow "${EPHOR_FLOW:-}" \
+      --arg mcp "${EPHOR_MCP_CONFIG:-}" \
+      --arg sprof "${EPHOR_SETTINGS_PROFILES:-}" \
       '{
          schema_version: $sv,
          session_id: $sid,
@@ -264,7 +407,11 @@ base_state() {
          notification: null,
          last_summary: "",
          provider: $prov,
-         ticket: $ticket
+         ticket: $ticket,
+         flow_run: $frun,
+         flow: $flow,
+         mcp_config: $mcp,
+         settings_profiles: $sprof
        }'
   fi
 }
@@ -358,14 +505,35 @@ speech_append_locked() {
   lock="${log}.lock"
   dir="$(dirname "$log")"
   mkdir -p "$dir" 2>/dev/null || return 0
-  ( flock -x 9; printf '%s\n' "$payload" >> "$log" ) 9>"$lock" 2>/dev/null || true
+  # No fd-locking tool at all: append anyway -- one short O_APPEND write.
+  ( lock_fd9 -1; printf '%s\n' "$payload" >> "$log" ) 9>"$lock" 2>/dev/null || true
+}
+
+# UTC timestamp with milliseconds. GNU date knows %3N; BSD date prints it
+# literally, so anything not ending in three digits + Z falls back to perl,
+# then to whole seconds.
+now_ms() {
+  local ts
+  ts="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ 2>/dev/null)" || ts=""
+  case "$ts" in
+    *.[0-9][0-9][0-9]Z) printf '%s' "$ts"; return 0 ;;
+  esac
+  if command -v perl >/dev/null 2>&1; then
+    ts="$(perl -MPOSIX=strftime -MTime::HiRes=time -e \
+      '$t = time; printf "%s.%03dZ", strftime("%Y-%m-%dT%H:%M:%S", gmtime($t)), ($t - int($t)) * 1000' \
+      2>/dev/null)" || ts=""
+    case "$ts" in
+      *.[0-9][0-9][0-9]Z) printf '%s' "$ts"; return 0 ;;
+    esac
+  fi
+  printf '%s' "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
 }
 
 emit_speech_stop_event() {
   local sid="$1"
   [ -z "$sid" ] && return 0
   local ts record
-  ts="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
+  ts="$(now_ms)"
   record="$(jq -nc --arg ts "$ts" --arg sid "$sid" \
     '{event: "stop", ts: $ts, session_id: $sid}' 2>/dev/null)" || return 0
   speech_append_locked "$record"
@@ -382,6 +550,9 @@ store_last_reply() {
   # file via a new descriptor would self-deadlock (advisory locks conflict
   # across open descriptions even within one process). The mktemp+rename keeps
   # the write atomic regardless. Best-effort; never blocks.
+  #
+  # The pid-file fallback is the exception: that lock is not inherited — the
+  # main handler drops it when it exits — so take it here for the merge.
   local sid="$1" reply="$2"
   [ -z "$sid" ] && return 0
   # Defense-in-depth: this runs in a backgrounded subshell that re-parses the
@@ -394,6 +565,23 @@ store_last_reply() {
   local sf="$STATE_DIR/$sid.json"
   [ -f "$sf" ] || return 0
   reply="$(printf '%s' "$reply" | head -c 2000)"
+  local held=""
+  if [ "${LOCK_KIND:-fd}" = "excl" ]; then
+    # $$ is the main handler's pid even here, and it is about to exit: record
+    # this subshell's own pid (bash 3.2 has no $BASHPID) so the lock isn't
+    # mistaken for a dead holder's.
+    local me
+    me="$(exec sh -c 'echo "$PPID"')" || me=""
+    held="$LOCK_DIR/$sid.lock.pid"
+    excl_lock "$held" 2 "${me:-$$}" || return 0
+  fi
+  store_last_reply_locked "$sf" "$reply"
+  [ -n "$held" ] && rm -f "$held" 2>/dev/null
+  return 0
+}
+
+store_last_reply_locked() {
+  local sf="$1" reply="$2"
   local merged tmp
   merged="$(jq -c --arg r "$reply" '. + {last_reply: $r}' "$sf" 2>/dev/null)" || return 0
   [ -z "$merged" ] && return 0
@@ -432,7 +620,12 @@ emit_speech_start_event() {
     # Wait up to ~3s for the assistant message to flush to the transcript.
     local prev_size=-1 size
     for _ in 1 2 3 4 5 6; do
-      size="$(stat -c %s "$transcript" 2>/dev/null || echo 0)"
+      # GNU stat, then BSD stat, then a portable (slower) byte count.
+      size="$(stat -c %s "$transcript" 2>/dev/null \
+        || stat -f %z "$transcript" 2>/dev/null \
+        || wc -c <"$transcript" 2>/dev/null)" || size=""
+      size="$(printf '%s' "$size" | tr -d ' \t\n')"
+      case "$size" in ''|*[!0-9]*) size=0 ;; esac
       if [ "$size" = "$prev_size" ] && [ "$size" -gt 0 ]; then
         break
       fi

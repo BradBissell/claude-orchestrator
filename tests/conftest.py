@@ -55,5 +55,9 @@ def _sandbox_user_paths(
         "EPHOR_NOTIFY_BATCH_THRESHOLD",
         "EPHOR_PERMISSION_WAIT_SEC",
         "EPHOR_WORKTREE_ROOT",
+        "EPHOR_NOTIFY_TOP_ONLY",
+        # Launches append to an inherited value; a developer's own must not
+        # leak into what the launcher tests assert.
+        "OTEL_RESOURCE_ATTRIBUTES",
     ):
         monkeypatch.delenv(name, raising=False)

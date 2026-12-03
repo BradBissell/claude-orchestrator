@@ -4,7 +4,8 @@ When a session is started outside ephor's hook coverage (e.g. before `ephor init
 was run, or the SessionStart hook missed the TMUX env var), the state file's
 tmux_* fields stay null and `ephor tui`'s Enter-to-jump can't help.
 
-This module fixes that gap by walking /proc + `tmux list-panes` to
+This module fixes that gap by walking the process tree (``/proc`` on Linux,
+``ps``/``lsof`` on macOS, via :mod:`ephor.osproc`) + `tmux list-panes` to
 reconstruct the mapping (cwd, agent_pid) → (tmux_session, tmux_window,
 tmux_pane). It scans for every supported agent binary (claude, gemini, codex,
 grok), not just Claude. Use it on demand from the CLI (`ephor refresh-tmux`) or
@@ -13,15 +14,15 @@ inline from the TUI when a jump misses.
 
 from __future__ import annotations
 
-import os
 import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from ephor import osproc
 from ephor.providers import KNOWN_BINARIES, PROVIDERS
 
-# Bound on parent-walk depth so a corrupt /proc entry can't loop forever.
+# Bound on parent-walk depth so a corrupt process table can't loop forever.
 MAX_ANCESTOR_DEPTH = 32
 
 # binary name → provider name, for tagging discovered processes and picking the
@@ -121,23 +122,11 @@ def _agent_pids() -> dict[int, str]:
 
 
 def _read_proc_cwd(pid: int) -> str | None:
-    try:
-        return os.readlink(f"/proc/{pid}/cwd")
-    except OSError:
-        return None
+    return osproc.process_cwd(pid)
 
 
 def _read_proc_ppid(pid: int) -> int | None:
-    try:
-        with open(f"/proc/{pid}/status") as f:
-            for line in f:
-                if line.startswith("PPid:"):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        return int(parts[1])
-    except (OSError, ValueError):
-        return None
-    return None
+    return osproc.parent_pid(pid)
 
 
 _VALID_SID = set("0123456789abcdefABCDEF-")
@@ -145,21 +134,18 @@ _VALID_SID = set("0123456789abcdefABCDEF-")
 
 def _read_session_id_from_cmdline(pid: int, resume_flags: tuple[str, ...]) -> str | None:
     """If the agent was launched to resume a session (e.g. `claude --resume
-    <sid>`, `grok -s <sid>`), extract the session_id from /proc/<pid>/cmdline.
+    <sid>`, `grok -s <sid>`), extract the session_id from the process's argv.
     `resume_flags` are the provider's flags that precede a session id. Returns
     None for fresh sessions, unreadable cmdlines, or a provider with no resume
     flags."""
     if not resume_flags:
         return None
-    flags = tuple(f.encode() for f in resume_flags)
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            argv = f.read().split(b"\0")
-    except OSError:
+    argv = osproc.process_cmdline(pid)
+    if not argv:
         return None
     for i, arg in enumerate(argv):
-        if arg in flags and i + 1 < len(argv):
-            sid = argv[i + 1].decode(errors="ignore").strip()
+        if arg in resume_flags and i + 1 < len(argv):
+            sid = argv[i + 1].strip()
             # UUID-shaped (lower/upper hex + dashes). Reject anything else
             # so a bogus argv can't map to a state-file path-traversal.
             if sid and 8 <= len(sid) <= 64 and all(c in _VALID_SID for c in sid):

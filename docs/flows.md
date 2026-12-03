@@ -31,8 +31,8 @@ take tick.lock → search Jira → diff against snapshot.json → create runs
 ```
 
 The dashboard runs a tick every 60 seconds while it is open. `ephor flows
-watch` does the same in a terminal, and a systemd timer can run `ephor
-flows tick` on a schedule. All three can run at once: a tick that finds
+watch` does the same in a terminal, and a systemd timer (a launchd agent on
+macOS) can run `ephor flows tick` on a schedule. All three can run at once: a tick that finds
 another tick holding the lock returns immediately, and a tick that finds the
 snapshot less than 45 seconds old is **skipped** before it asks Jira
 anything, so three tickers cost one search a minute. `ephor flows tick
@@ -191,16 +191,21 @@ which repo to ask `gh` about.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `tmux_session` | `""` | Session to open flow windows in. `""` means tmux's current session. Set it when ticks run outside tmux (the systemd timer). |
+| `tmux_session` | `""` | Session to open flow windows in. `""` means tmux's current session. Set it when ticks run outside tmux (the systemd timer or launchd agent). |
 | `max_active_agents` | `4` | Agent slots. A slot is a session still at work, started by a flow or by hand; one idle (or waiting at its prompt) longer than `settle` has finished and frees its slot. An approved agent run that finds every slot taken is **queued** (see [The agent queue](#the-agent-queue)). |
 | `max_runs_per_hour` | `6` | Agent (`start =`) launches across all flows in the last hour. |
 | `ticket_breaker` | `3` | Agent launches for one ticket in the last hour before that ticket's agent flows are blocked. |
 | `max_commands_per_hour` | `60` | `command =` launches across all flows in the last hour. A separate budget: a notification script neither uses up nor waits behind the agent caps. |
+| `max_awaiting_human` | `0` (off) | Back-pressure from you. When this many things are waiting on you — live sessions at a permission prompt (`WAITING_PERMISSION`) or a question (`WAITING_ANSWER`), plus flow runs awaiting your confirmation — approved agent (`start =`) runs are held as `blocked: human queue full (5/4)` instead of launched, and retried every tick. More agents would only lengthen the queue at the one station that can't scale. `command =` flows are unaffected; an errored session (`ERROR`) doesn't count. Runs that were already awaiting confirmation when you approved a run don't count against it — you approved it with that queue in front of you, and a full confirm queue must not make a yes do nothing; runs that arrive after the approval, and sessions waiting on you, still do. |
 | `max_event_age` | `"30m"` | A tick after a longer gap creates every run as `stale` and waiting for confirmation. |
 | `confirm_ttl` | `"24h"` | A run that nobody approves within this time expires. So does an approved (or `auto`) run that a guard or a pause has held this long since it was approved (or created): a yes from days ago does not launch today. |
 | `queue_ttl` | `"3d"` | How long an approved agent run may wait in the queue for a slot before it expires (`queued past queue_ttl`). Used instead of `confirm_ttl` while the run is queued. |
 | `pr_interval` | `"5m"` | Minimum spacing between rounds of `gh` lookups for `on_pr` rules. |
 | `settle` | `"10m"` | How long a session must be continuously idle for `on_session = "idle"`. |
+| `mcp_config` | `""` | A Claude Code MCP profile (an `--mcp-config` JSON file, absolute or `~`) for every `start =` flow that doesn't set its own. The agent is launched with `--strict-mcp-config --mcp-config <path>` and `ENABLE_CLAUDEAI_MCP_SERVERS=false`, so the profile is its *only* source of MCP servers. Claude only: other providers ignore it, and `ephor flows check` warns. Like a flow's own `mcp_config`, it is part of what every flow inheriting it runs: editing it — the setting or the file's contents — expires their pending runs. The file must be yours and not writable by group or others (`chmod 600`), or the run fails at launch. |
+| `env_drop` | `[]` | More environment variables every agent launch unsets, on top of the default list: `EPHOR_JIRA_TOKEN`, `JIRA_API_TOKEN`, `ATLASSIAN_API_TOKEN`, `CONFLUENCE_API_TOKEN`, `EPHOR_NOTIFY_TOKEN`, `EPHOR_NOTIFY_URL`. An agent window would otherwise inherit them from tmux's global environment. Applies to every agent ephor starts (`ephor start`, `ephor resume`, `start =` flows, `N` on a ticket row); `command =` flows and `ephor start --no-agent` shells keep them. Example: `env_drop = ["GH_TOKEN", "AWS_SECRET_ACCESS_KEY"]`. |
+| `settings` | `[]` | Claude Code settings files (absolute or `~`) for every `start =` flow, merged in order and passed as **one** `--settings '<json>'` (claude takes only one). Objects are merged key by key, recursively; arrays are concatenated with duplicates dropped; for anything else the later file wins. A flow's own `settings` are merged after these. Each file must exist, be yours and not be group- or world-writable — a missing or unsafe file fails the run at launch, it is never dropped — and `ephor flows check` reports it. Its contents are part of the flow's fingerprint, so editing it expires pending runs. Claude only: other providers ignore it, with a warning. |
+| `sandbox` | `false` | `true` puts `~/.claude/settings-profiles/sandbox.json` in front of `settings`, for every `start =` flow — a shortcut for Claude Code's sandbox (`"sandbox": {"enabled": true, …}` in that file). Off by default. You write the file; with `"failIfUnavailable": true` in it, claude refuses to start rather than run unsandboxed. On Ubuntu the sandbox (bubblewrap) can fail when nested inside another user namespace — an agent started from inside a container, a Snap/Flatpak terminal or another sandboxed agent; the window then shows claude's error. |
 
 Durations are `"90s"`, `"30m"`, `"1h30m"`, `"2d"`, or a number of seconds.
 
@@ -221,6 +226,8 @@ Each flow is its own `[[flow]]` table.
 | `from` | no | `on_enter` only. A status name or a list of them: fire only when the ticket came *from* one of these. A ticket that appears on the board already in the status came from nowhere, and never matches. |
 | `jql` | no | An extra Jira condition the ticket must also meet, e.g. `"labels = needs-review"`. On a tick with candidate events for the rule, ephor runs **one** search, `key in (<candidates>) AND (<jql>)`, and drops the candidates it doesn't return. No `ORDER BY`. |
 | `repo` | no | Run this flow in this checkout (absolute, or starting with `~`) instead of the ticket's worktree or `[repos]` entry. A `repo` that doesn't exist is `no repo`, never a fall back to another checkout. For `on_pr`, it is also where PRs are looked up for tickets that have no repo of their own. |
+| `mcp_config` | no | `start =` only: this flow's MCP profile, overriding `[flows] mcp_config` (see above). It is part of what the flow runs, so editing it expires the flow's pending runs, like editing its template. A profile that doesn't exist fails the run at launch — it is never widened back to the agent's full set of servers — and `ephor flows check` reports it as an error. |
+| `settings` | no | `start =` only: a settings file or a list of them, merged after `[flows] settings` (and the sandbox profile). See `[flows] settings`. |
 
 **Templates.** `start` and `command` may use these placeholders and nothing
 else. Write `{{` and `}}` for literal braces. A value the event doesn't
@@ -317,8 +324,11 @@ in. Its environment includes:
 | Variable | Value |
 |---|---|
 | `EPHOR_FLOW_RUN` | The run id, e.g. `DR-8222.review.10-3` |
+| `EPHOR_FLOW`, `EPHOR_MCP_CONFIG` | `start =` only: the flow's name and the MCP profile it launched with (if any). The hook keeps them, with `EPHOR_FLOW_RUN`, in the session's state file, so `ephor resume` reopens the agent on the same profile and OTel tags. The agent can write its own state file, so resume replays a profile only when `board.toml` names it now (or `ephor resume --mcp-config PATH` does), it is yours and nobody else can write it; otherwise it refuses and shows the path. |
+| `EPHOR_SETTINGS_PROFILES` | `start =` with settings only: the settings files the agent was launched with (a JSON list). Kept in the state file like `EPHOR_MCP_CONFIG`, and checked the same way on resume (the sandbox profile is always trusted, but must still be yours and not writable by others). |
 | `EPHOR_FLOW_PAYLOAD` | Path to a 0600 JSON file describing the event (below) |
 | `EPHOR_TICKET` | The ticket key. Agent sessions pick this up, so the dashboard binds them to the ticket. |
+| `OTEL_RESOURCE_ATTRIBUTES` | `start =` only: the inherited value plus `ephor.ticket`, `ephor.run_id` and `ephor.flow`, so an agent with OpenTelemetry enabled reports its usage by ticket and run (see the README's *Cost by ticket*). ephor never enables telemetry itself. |
 | `EPHOR_FLOW_TITLE`, `EPHOR_FLOW_STATUS` | `command =` only: the ticket title and status, safe to use inside quotes |
 
 The payload:
@@ -372,7 +382,11 @@ Before a claimed run launches, the guards are checked in this order:
 1. the pause flag (`ephor flows pause`);
 2. `command =` flows: `max_commands_per_hour`, and that is all;
 3. agent (`start =`) flows: `max_runs_per_hour`, `ticket_breaker`,
-   the **agent queue** (`max_active_agents`), and the **launch guard**. The guard refuses if a
+   **`max_awaiting_human`** (when set), the **agent queue**
+   (`max_active_agents`), and the **launch guard**. `max_awaiting_human`
+   comes before the queue: a run held because *you* are the bottleneck is
+   `blocked` and ages out on `confirm_ttl`, rather than taking a place in
+   the queue for an agent slot. The launch guard refuses if a
    live session is already bound to the ticket (by a fact — a pin,
    `EPHOR_TICKET`, its branch — not a session that merely mentions the key),
    a session was launched on it in the last 10 minutes (a dashboard restart
@@ -380,7 +394,8 @@ Before a claimed run launches, the guards are checked in this order:
    session that is still live. A session that has been idle (or waiting at
    its prompt) for longer than `settle` doesn't count as on the ticket: it
    has finished with it, and it frees its agent slot too. A
-   session scan that fails blocks too: an unknown count is not zero;
+   session scan that fails blocks too: an unknown count is not zero — of
+   live agents, or of sessions waiting on you;
 4. an uncached re-read of the ticket from Jira. An `on_enter` run whose
    ticket has already left the status expires, and so does any
    `assignee = "me"` run whose ticket is no longer yours. A re-read that
@@ -473,7 +488,7 @@ from `⊘` blocked ones.
 | `ephor flows watch [--interval 60]` | Tick every interval until Ctrl-C, printing only when something happened |
 | `ephor flows ls [--all] [--ticket K] [--flow F]` | Runs, newest first (finished ones for a day, or all with `--all`), optionally for one ticket or flow |
 | `ephor flows show <run>` | One run in full: state, reason, attempts, every timestamp, its payload, and the last lines of its output (`command =` flows) |
-| `ephor flows explain <KEY> [flow]` | For each flow (or the one named), whether it would fire on the ticket now, and if not, the first gate that stops it: `not on board`, `adopting`, `assignee`, `status match`, `no event`, `run exists` (with its state), `jql`, `no repo`, `PR lookup not due`, `paused`, `caps`, `launch guard`. Uses the tick's own checks against the last snapshot. Read-only: it writes and launches nothing |
+| `ephor flows explain <KEY> [flow]` | For each flow (or the one named), whether it would fire on the ticket now, and if not, the first gate that stops it: `not on board`, `adopting`, `assignee`, `status match`, `no event`, `run exists` (with its state), `jql`, `no repo`, `PR lookup not due`, `paused`, `caps`, `human queue`, `launch guard`. Uses the tick's own checks against the last snapshot. Read-only: it writes and launches nothing |
 | `ephor flows approve <run>` / `deny <run>` | Answer a run that is awaiting confirmation. `<run>` may be a unique prefix, but the ticket key must be typed whole |
 | `ephor flows retry <run>` | Put a stuck, failed or expired run back to awaiting confirmation |
 | `ephor flows pause` / `resume` | Stop / restart all dispatching. `resume` says how many held runs will go |
@@ -622,7 +637,27 @@ AccuracySec=10s
 WantedBy=timers.target
 ```
 
-A tick run from systemd has no tmux client of its own, so set
+**As a launchd agent (macOS).** The same tick every minute, while you are
+logged in. Copy
+[`docs/examples/launchd/ephor.flows.plist`](examples/launchd/ephor.flows.plist)
+to `~/Library/LaunchAgents/`, replace `YOU` in it with your user name
+(launchd expands neither `~` nor `$HOME` in a plist), then:
+
+```sh
+install -m 600 /dev/null ~/.config/ephor/flows.env
+$EDITOR ~/.config/ephor/flows.env        # EPHOR_JIRA_URL=… EPHOR_JIRA_EMAIL=… EPHOR_JIRA_TOKEN=…
+plutil -lint ~/Library/LaunchAgents/ephor.flows.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ephor.flows.plist
+tail -f ~/Library/Logs/ephor-flows.log
+```
+
+launchd has no `EnvironmentFile`, so the agent runs `ephor flows tick`
+through `sh -c` after sourcing `flows.env` with `set -a`: keep each value
+shell-safe (quote it if it contains spaces or `$`). `launchctl kickstart -k
+gui/$(id -u)/ephor.flows` runs a tick now; `launchctl bootout
+gui/$(id -u)/ephor.flows` stops it.
+
+A tick run from systemd or launchd has no tmux client of its own, so set
 `[flows] tmux_session` to a session that exists (for example `main`);
 `ephor flows check` warns when it is empty outside tmux. A flow whose
 window can't be opened, because the tmux server isn't running or the
@@ -644,7 +679,8 @@ session doesn't exist, stays `blocked` and is retried with a backoff (1, 2,
 - **A run is blocked.** `ephor flows ls` shows the reason, `ephor flows show
   <run>` everything else. A `launch guard` reason means an agent is already
   on the ticket; `no repo` means you need a `[repos]` entry (or the flow's
-  `repo`).
+  `repo`); `human queue full (5/4)` means `max_awaiting_human` is holding it
+  until you answer something (`ephor attention` lists what).
 - **The board search fails.** The message carries Jira's HTTP status and
   its own words (`HTTP 401` is the token, `HTTP 400` usually the JQL). On
   `HTTP 429` ephor honours Jira's `Retry-After`: ticks don't search again
@@ -656,8 +692,9 @@ session doesn't exist, stays `blocked` and is retried with a backoff (1, 2,
   PR that was already open the first time ephor looked is a baseline.
 - **Stop everything now:** `ephor flows pause`.
 - **What happened to a ticket:** `ephor log DR-8222` shows its
-  `ticket_transitioned` events and every step of its runs: `flow_created`,
-  `flow_approved`, `flow_dispatched` (a window opened), `flow_blocked`,
+  `ticket_transitioned` events (with the lanes it moved between) and every
+  step of its runs: `flow_created`, `flow_approved`, `flow_launching` (an
+  attempt began), `flow_dispatched` (a window opened), `flow_blocked`,
   `flow_finished` (done or failed), `flow_expired`, `flow_stuck`,
   `flow_cancelled` (denied) and `flow_rearmed` (`ephor flows retry`).
 

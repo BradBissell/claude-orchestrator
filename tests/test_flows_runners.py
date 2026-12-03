@@ -242,6 +242,9 @@ def test_a_worktree_agent_flow_passes_the_flow_env_to_the_launcher(tmp_path: Pat
         detached: bool,
         target_session: str,
         extra_env: dict[str, str] | None,
+        mcp_config: str = "",
+        flow: str = "",
+        settings: tuple[str, ...] = (),
     ) -> StartResult:
         seen.update(
             ticket=ticket,
@@ -254,6 +257,8 @@ def test_a_worktree_agent_flow_passes_the_flow_env_to_the_launcher(tmp_path: Pat
             detached=detached,
             target_session=target_session,
             extra_env=extra_env,
+            mcp_config=mcp_config,
+            flow=flow,
         )
         return StartResult(True, "ok", window="@3", pane="%3")
 
@@ -276,6 +281,9 @@ def test_a_worktree_agent_flow_passes_the_flow_env_to_the_launcher(tmp_path: Pat
     }
     assert seen["prompt"] == "/implement DR-1"
     assert seen["title"] == RUN.title
+    assert seen["mcp_config"] == ""
+    # The flow is handed over as it is, not parsed back out of the run id.
+    assert seen["flow"] == RUN.flow
 
 
 def test_live_panes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -382,3 +390,127 @@ def test_flow_panes(monkeypatch: pytest.MonkeyPatch) -> None:
     assert runners.flow_panes() is None
     monkeypatch.setattr(subprocess, "run", slow)
     assert runners.flow_panes() is None
+
+
+# --- MCP profiles and OTel attribution ------------------------------------------------
+
+
+def _agent_rule(**extra: Any) -> FlowRule:
+    return FlowRule(
+        name="review",
+        trigger=Trigger.ON_ENTER,
+        value="Peer Review",
+        start="/review-pr {ticket}",
+        **extra,
+    )
+
+
+def test_an_agent_flow_carries_its_run_for_otel_and_its_mcp_profile(tmp_path: Path) -> None:
+    profile = tmp_path / "auto.json"
+    profile.write_text("{}")
+    profile.chmod(0o600)
+    calls: list[dict[str, Any]] = []
+    outcome = runners.launch(
+        RUN,
+        _agent_rule(),
+        repo=tmp_path,
+        repo_is_worktree=False,
+        payload=tmp_path / "p.json",
+        settings=FlowSettings(mcp_config=str(profile)),
+        launchers=runners.Launchers(open_window=_fake_window(calls)),
+    )
+    assert outcome.ok
+    (call,) = calls
+    assert call["command"].endswith(f"--strict-mcp-config --mcp-config {profile}")
+    assert call["env"]["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
+    assert call["env"]["OTEL_RESOURCE_ATTRIBUTES"] == (
+        f"ephor.ticket=DR-1,ephor.run_id={RUN.run_id},ephor.flow={RUN.flow}"
+    )
+
+
+def test_a_missing_mcp_profile_fails_the_run_rather_than_widening_it(tmp_path: Path) -> None:
+    calls: list[dict[str, Any]] = []
+    outcome = runners.launch(
+        RUN,
+        _agent_rule(mcp_config=str(tmp_path / "gone.json")),
+        repo=tmp_path,
+        repo_is_worktree=False,
+        payload=tmp_path / "p.json",
+        settings=FlowSettings(),
+        launchers=runners.Launchers(open_window=_fake_window(calls)),
+    )
+    assert not outcome.ok and outcome.fatal
+    assert "does not exist" in outcome.message
+    assert calls == []
+
+
+def test_a_profile_others_can_write_fails_the_run_at_dispatch(tmp_path: Path) -> None:
+    profile = tmp_path / "auto.json"
+    profile.write_text("{}")
+    profile.chmod(0o664)
+    calls: list[dict[str, Any]] = []
+    outcome = runners.launch(
+        RUN,
+        _agent_rule(mcp_config=str(profile)),
+        repo=tmp_path,
+        repo_is_worktree=False,
+        payload=tmp_path / "p.json",
+        settings=FlowSettings(),
+        launchers=runners.Launchers(open_window=_fake_window(calls)),
+    )
+    assert not outcome.ok and outcome.fatal
+    assert "writable by group or others" in outcome.message
+    assert calls == []
+
+
+def test_a_non_claude_flow_ignores_the_mcp_profile(tmp_path: Path) -> None:
+    calls: list[dict[str, Any]] = []
+    outcome = runners.launch(
+        RUN,
+        _agent_rule(provider="codex"),
+        repo=tmp_path,
+        repo_is_worktree=False,
+        payload=tmp_path / "p.json",
+        settings=FlowSettings(mcp_config=str(tmp_path / "gone.json")),
+        launchers=runners.Launchers(open_window=_fake_window(calls)),
+    )
+    assert outcome.ok
+    assert "--mcp-config" not in calls[0]["command"]
+
+
+def test_an_agent_flow_launches_with_its_merged_settings(tmp_path: Path) -> None:
+    profile = tmp_path / "sandbox.json"
+    profile.write_text('{"sandbox": {"enabled": true}}')
+    profile.chmod(0o600)
+    calls: list[dict[str, Any]] = []
+    outcome = runners.launch(
+        RUN,
+        _agent_rule(settings=(str(profile),)),
+        repo=tmp_path,
+        repo_is_worktree=False,
+        payload=tmp_path / "p.json",
+        settings=FlowSettings(),
+        launchers=runners.Launchers(open_window=_fake_window(calls)),
+    )
+    assert outcome.ok, outcome.message
+    (call,) = calls
+    assert """--settings '{"sandbox":{"enabled":true}}'""" in call["command"]
+
+
+def test_a_missing_sandbox_fails_the_run_rather_than_launch_unsandboxed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))  # no ~/.claude/settings-profiles/sandbox.json
+    calls: list[dict[str, Any]] = []
+    outcome = runners.launch(
+        RUN,
+        _agent_rule(),
+        repo=tmp_path,
+        repo_is_worktree=False,
+        payload=tmp_path / "p.json",
+        settings=FlowSettings(sandbox=True),
+        launchers=runners.Launchers(open_window=_fake_window(calls)),
+    )
+    assert not outcome.ok and outcome.fatal
+    assert "sandbox.json does not exist" in outcome.message
+    assert calls == []

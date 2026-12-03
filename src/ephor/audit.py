@@ -80,7 +80,7 @@ ENV_TRANSCRIPT_ROOT = "EPHOR_TRANSCRIPT_ROOT"
 # Session ids are interpolated into a glob below. Anchor them to the same
 # alphabet the hook handler already enforces so a hostile id cannot escape
 # into a pattern that matches somebody else's transcript.
-_SAFE_SESSION = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_SAFE_SESSION = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
 
 # `detail` on a transition event reads "#123: BEFORE → AFTER". We only ever
 # want the state it landed in.

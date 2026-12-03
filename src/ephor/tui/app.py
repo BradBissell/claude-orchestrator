@@ -69,6 +69,7 @@ from ephor.account_usage import (
 from ephor.account_usage import (
     save_store as save_account_store,
 )
+from ephor.attention import is_review_lane
 from ephor.board import BoardConfig
 from ephor.constants import WORK_ATTENTION_DISPLAY, AgentStatus, WorkAttention
 from ephor.flows import runs as flow_runs
@@ -754,6 +755,15 @@ class EphorApp(App[int]):
         work = self._work_attention(agent)
         if work is not None:
             pr = self._prs.cached(agent.cwd)
+            # Red CI on a ticket in a review lane leads the ranking (it
+            # blocks the review everything else in the lane queues behind).
+            rank_kind = ""
+            if (
+                work is WorkAttention.CI_FAILED
+                and ticket
+                and is_review_lane(self._lanes.column(self._lanes.lane_of(ticket)))
+            ):
+                rank_kind = "CI_RED_REVIEW"
             self._attention.append(
                 Attention(
                     session_id=agent.session_id,
@@ -761,6 +771,7 @@ class EphorApp(App[int]):
                     label=label,
                     detail=f"{WORK_ATTENTION_DISPLAY[work][1]} — {where}",
                     url=pr.url if pr is not None else "",
+                    rank_kind=rank_kind,
                 )
             )
 
@@ -1617,7 +1628,7 @@ class EphorApp(App[int]):
         if agent is None:
             self._set_toast("that session is gone")
             return
-        self._resume_worker(sid, agent.provider or "claude", agent.cwd, self._ticket_for_sid(sid))
+        self._resume_worker(agent, self._ticket_for_sid(sid))
 
     @work(thread=True, exit_on_error=False, group="launch")
     def _start_work(self, ticket: str, provider: str, cwd: str) -> None:
@@ -1628,8 +1639,17 @@ class EphorApp(App[int]):
         )
 
     @work(thread=True, exit_on_error=False, group="launch")
-    def _resume_worker(self, sid: str, provider: str, cwd: str, ticket: str) -> None:
-        result = launcher.resume(sid, provider=provider, cwd=cwd, ticket=ticket)
+    def _resume_worker(self, agent: AgentState, ticket: str) -> None:
+        result = launcher.resume(
+            agent.session_id,
+            provider=agent.provider or "claude",
+            cwd=agent.cwd,
+            ticket=ticket,
+            mcp_config=agent.mcp_config,
+            run_id=agent.flow_run,
+            flow=agent.flow,
+            settings=agent.settings_profiles,
+        )
         self.call_from_thread(self._set_toast, result.message)
 
     async def action_kill(self) -> None:
@@ -1786,7 +1806,7 @@ class EphorApp(App[int]):
         #   - FAILED with "can't find {pane,window,session}": claude moved to a
         #     new pane (e.g. user closed the window and `claude --resume`d,
         #     leaving the recorded pane_id pointing at a dead pane).
-        # enrich_state_files re-walks /proc + tmux and overwrites the state
+        # enrich_state_files re-walks the process tree + tmux and overwrites the state
         # file when it finds the live agent_pid in a different pane.
         if _is_stale_tmux_ref(outcome):
             self._set_toast("looking up tmux pane…")
